@@ -1,0 +1,27 @@
+{
+  "visual_tests": [
+    {
+      "test_id": "v1",
+      "test_name": "Contact Form Layout and Responsiveness",
+      "test_description": "Check if all form fields, labels, placeholders, the character counter, and the submit button are correctly displayed and aligned on various screen sizes (e.g., desktop, tablet, mobile).",
+      "why_important": "Ensures usability and accessibility across different devices, preventing UI elements from being cut off or misaligned.",
+      "priority": "high"
+    },
+    {
+      "test_id": "v2",
+      "test_name": "Message Field Character Counter Visibility and Initial State",
+      "test_description": "Confirm that the character counter '0/10 characters minimum' is visible below or near the 'message' textarea upon page load.",
+      "why_important": "This unique characteristic guides the user on input requirements and should be clearly presented.",
+      "priority": "medium"
+    }
+  ],
+  "functional_tests": [
+    {
+      "test_id": "f1",
+      "test_type": "semantic_bug_confirmation",
+      "test_name": "Email Field Accepts Invalid Formats Due to type='text'",
+      "target_element": "email",
+      "test_data": {
+        "email": "not-an-email"
+      },
+      "expected_behavior": "Form

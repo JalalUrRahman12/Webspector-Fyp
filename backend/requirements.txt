@@ -1,0 +1,17 @@
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+python-dotenv==1.0.0
+playwright==1.41.0
+openai==1.10.0
+httpx>=0.23.0,<0.28.0
+psycopg2-binary==2.9.9
+sqlalchemy==2.0.25
+pydantic==2.5.3
+pydantic-settings==2.1.0
+pillow==10.2.0
+requests==2.31.0
+python-multipart==0.0.6
+# Google Gemini (FREE - aistudio.google.com)
+google-generativeai==0.8.3
+# Anthropic Claude
+anthropic==0.39.0
