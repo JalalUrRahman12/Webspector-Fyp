@@ -1,0 +1,32 @@
+Response length: 14598
+First 500 chars:
+```json
+{
+  "bugs_found": [
+    {
+      "bug_id": "b1",
+      "title": "Email field accepts invalid format due to incorrect input type",
+      "description": "The email input field allows submission of invalid email addresses (e.g., 'not-an-email') without client-side validation. This is because the field uses `type='text'` instead of `type='email'`, preventing the browser from enforcing email format validation.",
+      "severity": "critical",
+      "confidence": 100,
+      "test_that_found_it":
+Last 500 chars:
+
+  "issue_analysis": {
+    "by_severity": {
+      "critical": 1,
+      "major": 1,
+      "minor": 6
+    },
+    "by_category": {
+      "visual": 0,
+      "functional": 8,
+      "interaction": 0,
+      "security": 0
+    },
+    "most_critical_issue": "Email field accepts invalid format due to incorrect input type",
+    "blocked_user_goals": [
+      "The primary goal is for the user to successfully send a message or inquiry to the organization and receive a response."
+    ]
+  },
+  "recommendations":

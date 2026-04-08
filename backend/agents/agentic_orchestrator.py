@@ -859,8 +859,38 @@ Return the JSON now:"""
         Ask the LLM to generate a fully custom test plan based on Stage 1
         understanding. Returns a parsed plan dict with test categories.
         """
+        # 3. Reduce the Stage 2 prompt length
+        semantic_map = page_understanding.get("dom_structure", {}).get("semantic_mapping", {})
+        if len(semantic_map) > 8:
+            items = list(semantic_map.items())[:8]
+            semantic_map_summary = dict(items)
+            semantic_map_summary["_truncated"] = (
+                f"... and {len(semantic_map) - 8} more fields"
+            )
+        else:
+            semantic_map_summary = semantic_map
+
+        reduced_understanding = {
+            "page_pattern": page_understanding.get("page_pattern"),
+            "user_goal": page_understanding.get("user_goal"),
+            "critical_elements": page_understanding.get("critical_elements", [])[:5],
+            "dom_structure": {
+                "fields": page_understanding.get("dom_structure", {}).get("fields", [])
+            },
+            "semantic_mapping": semantic_map_summary,
+            "semantic_issues": page_understanding.get("semantic_issues", [])
+        }
+        
         try:
-            prompt   = self._build_planning_prompt(page_understanding)
+            prompt   = self._build_planning_prompt(reduced_understanding)
+            
+            # 1. Print ACTUAL prompt being sent to LLM to stage2_prompt_debug.txt
+            try:
+                with open("stage2_prompt_debug.txt", "w", encoding="utf-8") as f:
+                    f.write(f"--- FIRST 500 CHARS ---\n{prompt[:500]}\n\n...\n\n--- LAST 500 CHARS ---\n{prompt[-500:]}\n")
+            except Exception as e:
+                print(f"[Agentic] Failed to write prompt debug: {e}")
+
             raw_json = self.llm.generate(
                 prompt=prompt,
                 model="gemini-2.5-flash",
@@ -1004,7 +1034,30 @@ CRITICAL PRINCIPLE  Observe, don't assume:
 - Use the SEMANTIC ISSUES and DOM STRUCTURE above to drive test generation
 - Each test must be based on an OBSERVATION, not a generic template
 
-Design tests SPECIFIC to this page. Generate 515 total tests across all categories.
+Design tests SPECIFIC to this page.
+
+---
+STRICT COUNT LIMITS — DO NOT EXCEED THESE:
+- visual_tests: exactly 2 items
+- functional_tests: exactly 3 items  
+- interaction_tests: exactly 2 items
+- edge_cases: exactly 2 items
+- security_tests: exactly 2 items
+- Total tests: exactly 11 items
+
+If you cannot fit a test within these limits, skip it.
+Quality over quantity — fewer well-formed tests beat
+many malformed ones.
+
+Each test object must have NO MORE than these fields:
+  test_id, test_name, test_type OR interaction_type OR
+  injection_type, target_element OR target, test_data,
+  expected_behavior, why_critical OR why_test OR
+  scenario_description
+
+Do not add extra fields. Do not add explanations.
+Keep all string values under 200 characters.
+---
 
 OUTPUT FORMAT: Return only the JSON below, no markdown, no extra text.
 
@@ -1080,14 +1133,17 @@ GUIDELINES:
 - IMPORTANT: For functional_tests, 'test_type' MUST BE EXACTLY ONE OF: "valid_input", "invalid_input", "empty_submission", "button_click", "link_test", or "custom"
 
 CRITICAL OUTPUT REQUIREMENTS:
-1. Return ONLY the JSON object  no markdown, no explanations
-2. Do NOT wrap output in ```json code fences
-3. Do NOT include any text before or after the JSON
-4. Start your response with {{ and end with }}
-5. Use double quotes for ALL strings
-6. Ensure every array is closed with ] and every object with }}
-
-Return the JSON now:""".strip()
+1. Your response must be a single, valid JSON object only.
+2. Do NOT include any text, explanation, or markdown before or 
+   after the JSON.
+3. Do NOT use trailing commas after the last item in any array 
+   or object.
+4. Do NOT truncate your response. If you cannot fit all tests,
+   reduce the number of tests per category rather than cutting 
+   off mid-JSON.
+5. Every string value must have properly escaped quotes.
+6. Your response must start with {{ and end with }}
+""".strip()
 
     # ------------------------------------------------------------------
     # Stage 3  Execute
@@ -1105,6 +1161,7 @@ Return the JSON now:""".strip()
         """
         results = {
             "url":                 url,
+            "stage2_used_fallback": test_plan.get("_is_fallback", False),
             "visual_results":      [],
             "functional_results":  [],
             "interaction_results": [],
@@ -1143,6 +1200,11 @@ Return the JSON now:""".strip()
             url, test_plan.get("security_tests", [])
         )
 
+        print("[Agentic] Executing accessibility tests...")
+        accessibility_results = self.executor.execute_accessibility_tests(url)
+        print(f"  Accessibility checks: {len(accessibility_results)} ran")
+        results["accessibility_results"] = accessibility_results
+
         return results
 
     # ------------------------------------------------------------------
@@ -1171,7 +1233,25 @@ Return the JSON now:""".strip()
             response_format="json",
         )
 
-        report = self._parse_json_safely(raw_json, fallback={})
+        import os
+        with open("stage4_debug.txt", "w", encoding="utf-8") as f:
+            f.write(f"Response length: {len(raw_json)}\n")
+            f.write(f"First 500 chars:\n{raw_json[:500]}\n")
+            f.write(f"Last 500 chars:\n{raw_json[-500:]}\n")
+
+        repaired_json = self._sanitize_js_expressions(raw_json)
+        repaired_json = self._repair_llm_json(repaired_json)
+
+        report = self._parse_json_safely(repaired_json, fallback={})
+        
+        if "bugs_found" not in report:
+            print("[Stage4] WARNING: bugs_found missing from LLM response — report may be incomplete")
+            report["bugs_found"] = []
+            report["summary"] = {
+                "total_tests_run": 0,
+                "bugs_found": 0,
+                "note": "Stage 4 analysis incomplete"
+            }
 
         # Inject test plan for traceability (limit size for DB storage)
         report["test_plan"] = {
@@ -1202,23 +1282,71 @@ Return the JSON now:""".strip()
                     "status":        r.get("status"),
                     "failure_reason": r.get("failure_reason"),
                     "error":         r.get("error"),
-                    "observations":  r.get("observations", [])[:3],
+                    "observations":  r.get("observations", [])[:2],
                     "vulnerability_found": r.get("vulnerability_found", False),
                 }
+                if "max_length_checks" in r:
+                    max_checks = r["max_length_checks"]
+                    no_limit_fields = [
+                        c for c in max_checks if c.get("no_limit_enforced")
+                    ]
+                    has_limit_fields = [
+                        c for c in max_checks if c.get("has_maxlength")
+                    ]
+                    
+                    if no_limit_fields or has_limit_fields:
+                        entry["observations"].append(
+                            f"MAX_LENGTH_ISSUE: {len(no_limit_fields)} fields "
+                            f"have NO limit (accept 1000+ chars). "
+                            f"{len(has_limit_fields)} fields have maxlength."
+                        )
                 
+                if r.get("test_id") == "dup_submit":
+                    dup_prevented = r.get("duplicate_prevented")
+                    mechanism = r.get("prevention_mechanism", "unknown")
+                    if dup_prevented is False:
+                        entry["observations"].append(
+                            f"DUPLICATE_SUBMIT_ISSUE: Form does NOT "
+                            f"prevent duplicate submissions. "
+                            f"Multiple POST requests fired on rapid double-click."
+                        )
+                    elif dup_prevented is True:
+                        entry["observations"].append(
+                            f"DUPLICATE_SUBMIT_OK: Form correctly prevents "
+                            f"duplicate submissions via {mechanism}."
+                        )
+
                 if "post_submission" in r:
                     ps = r["post_submission"]
-                    post_data = {}
-                    if ps.get("success_signal"):
-                        post_data["success_signal"] = ps["success_signal"]
-                    if ps.get("payload_issues"):
-                        post_data["payload_issues"] = ps["payload_issues"]
-                    if ps.get("console_errors"):
-                        post_data["console_errors"] = ps["console_errors"]
-                    entry["post_submission"] = post_data
+                    post_data = []
+                    sig = ps.get("success_signal", {})
+                    if sig.get("type") == "technical_only":
+                        post_data.append("POST_SUB: no visible confirmation (UX bug)")
+                    
+                    payload_issues = ps.get("payload_issues", [])
+                    if payload_issues:
+                        fields = [p.get('field') for p in payload_issues]
+                        post_data.append(f"PAYLOAD_MISSING: {fields}")
+                        
+                    console_errors = ps.get("console_errors", [])
+                    if console_errors:
+                        post_data.append(f"CONSOLE_ERRORS: {len(console_errors)} errors")
+                        
+                    if post_data:
+                        entry["post_submission"] = post_data
                 
                 summary.append(entry)
             return summary
+
+        accessibility_results = results.get("accessibility_results", [])
+        accessibility_summary = []
+        if accessibility_results:
+            passed = [r for r in accessibility_results if r.get("status") == "pass"]
+            failed = [r for r in accessibility_results if r.get("status") == "fail"]
+            for r in failed:
+                accessibility_summary.append(f"[FAIL] {r.get('test_name', '')}: {r.get('failure_reason', '')[:150]}")
+            for r in passed:
+                accessibility_summary.append(f"[PASS] {r.get('test_name', '')}")
 
         results_summary = {
             "visual_results":      summarize_results(results.get("visual_results", [])),
@@ -1226,15 +1354,43 @@ Return the JSON now:""".strip()
             "interaction_results": summarize_results(results.get("interaction_results", [])),
             "edge_case_results":   summarize_results(results.get("edge_case_results", [])),
             "security_results":    summarize_results(results.get("security_results", [])),
+            "accessibility_results": accessibility_summary,
         }
 
-        total_tests = sum(
-            len(v) for v in results_summary.values()
+        total_tests = 0
+        failed_tests = 0
+        for k, v in results.items():
+            if isinstance(v, list) and k.endswith("_results"):
+                total_tests += len(v)
+                failed_tests += sum(1 for r in v if isinstance(r, dict) and r.get("status") in ("fail", "error", "error"))
+
+        summary_text = json.dumps(results_summary, indent=2, default=str)
+        
+        # Dynamic limit: fewer chars allowed for complex forms
+        field_count = len(
+            understanding.get("dom_structure", {})
+            .get("fields", [])
         )
-        failed_tests = sum(
-            1 for lst in results_summary.values()
-            for r in lst if r.get("status") in ("fail", "error")
-        )
+        
+        # More fields = less text per test to stay within LLM limits
+        if field_count > 10:
+            MAX_PROMPT_CHARS = 8_000
+        elif field_count > 6:
+            MAX_PROMPT_CHARS = 10_000
+        else:
+            MAX_PROMPT_CHARS = 12_000
+        
+        print(f"[Stage4] Fields: {field_count}, "
+              f"Prompt limit: {MAX_PROMPT_CHARS} chars")
+        
+        if len(summary_text) > MAX_PROMPT_CHARS:
+            print(f"[Stage4] Truncating prompt: "
+                  f"{len(summary_text)} → {MAX_PROMPT_CHARS} chars")
+            summary_text = summary_text[:MAX_PROMPT_CHARS]
+            summary_text += (
+                "\n\n[NOTE: Test details truncated. "
+                "Focus on issues explicitly marked as FAIL or ISSUE.]"
+            )
 
         # Phase 4.5: semantic context block for root-cause analysis
         semantic_issues = understanding.get("semantic_issues", [])
@@ -1243,12 +1399,12 @@ Return the JSON now:""".strip()
             issues_json = json.dumps(semantic_issues, indent=2)
             semantic_context = (
                 "\n  KNOWN SEMANTIC ISSUES (from Stage 1 DOM analysis):\n"
-                "" + "" * 68 + "\n"
+                "" + "-" * 68 + "\n"
                 + issues_json + "\n"
                 + "When connecting test failures to these issues, cite the ROOT CAUSE:\n"
                 + "   \"Email field uses type='text'  browser skips format validation.\"\n"
                 + "   \"Fix: change <input type='text'> to <input type='email'>.\"\n"
-                + "" + "" * 68 + "\n"
+                + "" + "-" * 68 + "\n"
             )
 
         return f"""You are a senior QA engineer reviewing comprehensive automated test results.
@@ -1262,9 +1418,10 @@ User Goal  : {understanding.get('user_goal', 'Unknown')}
 TEST EXECUTION SUMMARY:
 Total tests run : {total_tests}
 Tests failed    : {failed_tests}
+Stage 2 Used Fallback Plan: {results.get('stage2_used_fallback', False)}
 
 DETAILED RESULTS:
-{json.dumps(results_summary, indent=2, default=str)}
+{summary_text}
 
 
 
@@ -1272,16 +1429,76 @@ YOUR TASK:
 Analyze the results and produce a structured bug report.
 
 Rules:
-- Only report bugs with confidence  70
+- Only report bugs with confidence >= 70
 - Focus on issues that break or degrade the user goal
-- Be specific  cite the test_id, what failed, and why it matters
-- 'error' status means automation failed (not necessarily a bug)  analyze context
-- 'fail' status means expected behavior was not met  this IS likely a bug
+- Be specific: cite the test_id, what failed, and why it matters
+- 'error' status means automation failed (not necessarily a bug): analyze context
+- 'fail' status means expected behavior was not met: this IS likely a bug
 - 'pass' tests with suspicious observations may still have bugs
 - If a semantic issue aligns with a failure, include root_cause with HTML fix
-- If post_submission.success_signal.detected is False, consider raising a UX bug for missing submission feedback.
+- [SUCCESS FEEDBACK RULE]:
+  Check post_submission.success_signal for every valid 
+  form submission test result.
+  
+  - If has_visible_confirmation is True -> no UX bug, form
+    correctly confirms submission to the user.
+  
+  - If type is "technical_only" (redirect or fields cleared
+    but has_visible_confirmation is False) -> RAISE a Medium
+    severity UX bug titled "No visible success feedback after
+    form submission". Business impact: users may resubmit the
+    form multiple times thinking it failed, leading to duplicate
+    submissions and poor user experience.
+  
+  - If type is "none_detected" -> RAISE a High severity bug
+    as the form may have silently failed.
+  
+  This rule applies to any website — visible confirmation is
+  a universal UX requirement for form submissions.
 - If payload_issues is non-empty, raise a Medium severity bug for each affected field.
 - If console_errors is non-empty after submission, investigate and raise as appropriate severity.
+- For security test results, check result['post_submission']['console_logs'] for any evidence of unescaped payload appearing in console output. If found, this indicates the application is logging user input without sanitization — flag as HIGH severity XSS risk even if no alert() fired, because console data rendered in admin panels will execute.
+- If stage2_used_fallback is True, note in the executive summary that test coverage may be reduced due to LLM response parsing issues, and recommend re-running the test.
+
+MAX CHARACTER LIMIT RULE:
+Check edge_case test results for max_length_checks data.
+If any field has no_limit_enforced: true, raise a Low/Medium
+severity bug: "No maximum character limit enforced on [field]
+input field". Business impact: database truncation risks,
+potential backend errors, poor data quality.
+
+DUPLICATE SUBMIT RULE:
+Check interaction test results for test_id "dup_submit".
+If duplicate_prevented is false, raise a Medium severity bug:
+"Form does not prevent duplicate submissions". Business impact:
+duplicate data in backend, increased server load, poor UX.
+If duplicate_prevented is true, no bug needed.
+
+ACCESSIBILITY RULE:
+Check accessibility_results for each check category:
+
+- a1 (Keyboard navigation): If FAIL, raise Medium severity bug:
+  "Keyboard navigation not fully supported". Impact: users who
+  cannot use a mouse are blocked from using the site.
+
+- a2 (Focus indicators): If FAIL, raise Medium severity bug:
+  "Focus indicators missing on interactive elements". Impact:
+  keyboard users cannot see which element is currently focused.
+
+- a3 (Form labels): If FAIL, raise Major severity bug:
+  "Form inputs missing accessible labels". Impact: screen reader
+  users cannot identify what each input field is for.
+
+- a4 (ARIA required): If FAIL, raise Low severity bug:
+  "Required fields not marked with aria-required". Impact:
+  screen readers may not announce mandatory fields correctly.
+
+- a5 (Button names): If FAIL, raise Major severity bug:
+  "Buttons missing accessible names". Impact: screen reader
+  users cannot determine the purpose of buttons.
+
+Only raise bugs for FAIL status. PASS results need no action.
+These checks apply universally to any website.
 
 Return ONLY valid JSON, no markdown:
 
@@ -1311,6 +1528,7 @@ Return ONLY valid JSON, no markdown:
 
   "summary": {{
     "total_tests_run": {total_tests},
+    "accessibility_tests": {len(results.get("accessibility_results", []))},
     "tests_passed": 0,
     "tests_failed": {failed_tests},
     "bugs_found": 0,
@@ -1356,6 +1574,196 @@ CONFIDENCE:
     # JSON Parsing Helpers
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Repair -1: Strip JS expressions BEFORE any other repair
+    # ------------------------------------------------------------------
+    def _sanitize_js_expressions(self, text: str) -> str:
+        """
+        Remove JavaScript expressions from inside JSON string values.
+        Targets patterns like:
+          "key": "..." + "a".repeat(N)
+          "key": "value" + "more"
+          "key": "x" * N
+        
+        Strategy: find these patterns and replace the entire
+        string value with just the first literal part.
+        Generic — works for any key or value.
+        """
+        import re
+        
+        # Pattern 1: "literal" + "literal"
+        # Replace with just the first part
+        text = re.sub(
+            r'("(?:[^"\\]|\\.)*")\s*\+\s*"(?:[^"\\]|\\.)*"',
+            r'\1',
+            text
+        )
+        
+        # Pattern 2: "literal" + "x".repeat(N)
+        # Replace with just the first literal part
+        text = re.sub(
+            r'("(?:[^"\\]|\\.)*")\s*\+\s*"[^"]*"\s*\.\s*repeat\s*\(\s*\d+\s*\)',
+            r'\1',
+            text
+        )
+        
+        # Pattern 3: "x".repeat(N) alone as a value
+        # Replace with a safe placeholder string
+        text = re.sub(
+            r'"[^"]{0,10}"\s*\.\s*repeat\s*\(\s*\d+\s*\)',
+            '"AAAAAAAAAA"',
+            text
+        )
+        
+        # Pattern 4: "x" * N (Python-style repetition)
+        text = re.sub(
+            r'"[^"]{0,10}"\s*\*\s*\d+',
+            '"AAAAAAAAAA"',
+            text
+        )
+        
+        # Pattern 5: "literal".slice(start, end) alone
+        text = re.sub(
+            r'"[^"]*"\s*\.\s*slice\s*\(\s*\d+\s*,\s*\d+\s*\)',
+            '"AAAAAAAAAA"',
+            text
+        )
+        
+        return text
+
+    # Repair 0: Fix unescaped quotes inside string values
+    # This is the most common cause of "Expecting ',' delimiter"
+    # Strategy: use a state machine to find strings and escape
+    # any unquoted double quotes found within them
+    def _fix_unescaped_quotes(self, text: str) -> str:
+        """
+        Fix unescaped double quotes inside JSON string values.
+        Example: "value": "uses type="text" here"
+        Becomes: "value": "uses type=\"text\" here"
+        
+        Generic — works for any JSON structure.
+        """
+        result = []
+        i = 0
+        in_string = False
+        prev_char = ''
+        
+        while i < len(text):
+            char = text[i]
+            
+            if char == '\\' and in_string:
+                # Already escaped — keep as is
+                result.append(char)
+                if i + 1 < len(text):
+                    result.append(text[i + 1])
+                    i += 2
+                continue
+            
+            if char == '"':
+                if not in_string:
+                    # Opening quote of a string
+                    in_string = True
+                    result.append(char)
+                else:
+                    # Could be closing quote OR unescaped quote inside string
+                    # Check if next non-space char is : , } ] 
+                    # If yes — this is a legitimate closing quote
+                    j = i + 1
+                    while j < len(text) and text[j] in ' \t\n\r':
+                        j += 1
+                    
+                    next_meaningful = text[j] if j < len(text) else ''
+                    
+                    if next_meaningful in (':', ',', '}', ']', ''):
+                        # Legitimate closing quote
+                        in_string = False
+                        result.append(char)
+                    else:
+                        # Unescaped quote inside string — escape it
+                        result.append('\\')
+                        result.append('"')
+            else:
+                result.append(char)
+            
+            prev_char = char
+            i += 1
+        
+        return ''.join(result)
+
+    def _repair_llm_json(self, raw_text: str) -> str:
+        """
+        Attempt to repair common JSON formatting errors from LLM output.
+        Generic utility — not specific to any test plan structure.
+        
+        Repairs attempted in order:
+        0. Fix unescaped internal string quotes
+        1. Extract JSON from markdown code blocks if present
+        2. Remove trailing commas before } or ]
+        3. Fix unescaped newlines inside string values
+        4. Truncation recovery — find last complete top-level key
+        """
+        import re
+        text = raw_text.strip()
+        
+        # Repair -1 (NEW - FIRST): Strip JS expressions before anything else
+        text = self._sanitize_js_expressions(text)
+        
+        # Repair 0: Fix unescaped quotes
+        text = self._fix_unescaped_quotes(text)
+        
+        # Repair 1: Extract from markdown code block if wrapped
+        md_match = re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
+        if md_match:
+            text = md_match.group(1).strip()
+        
+        # Repair 2: Remove trailing commas before closing brackets
+        # Handles: [1, 2, 3,] and {"a": 1, "b": 2,}
+        text = re.sub(r',\s*([}\]])', r'\1', text)
+        
+        # Repair 3: Fix unescaped newlines inside JSON strings
+        # Replace literal newlines inside quoted strings with \n
+        def fix_newlines_in_strings(s):
+            result = []
+            in_string = False
+            escape_next = False
+            for char in s:
+                if escape_next:
+                    result.append(char)
+                    escape_next = False
+                    continue
+                if char == '\\':
+                    escape_next = True
+                    result.append(char)
+                    continue
+                if char == '"':
+                    in_string = not in_string
+                    result.append(char)
+                    continue
+                if in_string and char == '\n':
+                    result.append('\\n')
+                    continue
+                result.append(char)
+            return ''.join(result)
+        
+        text = fix_newlines_in_strings(text)
+        
+        # Repair 4: Truncation recovery
+        # If JSON is cut off mid-way, find the last complete
+        # top-level key block and close the object properly
+        if not text.endswith('}'):
+            # Find the last position where a complete top-level 
+            # array value ends (last ']' that closes a top-level key)
+            last_valid = text.rfind('],')
+            if last_valid == -1:
+                last_valid = text.rfind(']')
+            if last_valid > len(text) // 2:
+                # Keep up to and including the last complete array
+                text = text[:last_valid + 1]
+                # Close the parent object
+                text = text.rstrip(',') + '\n}'
+        
+        return text
+
     def _parse_test_plan(self, raw: str, page_understanding: Optional[dict] = None) -> dict:
         """
         Robust JSON extraction for Stage 2 test plans.
@@ -1365,9 +1773,34 @@ CONFIDENCE:
             print("[AgenticOrchestrator]  Empty LLM response! Using default plan.")
             return self._get_default_plan(page_understanding)
 
+        # 2. Add response length sanity check BEFORE parsing
+        if len(raw.strip()) < 50:
+            print(f"[Stage2] LLM response too short ({len(raw)} chars) — using fallback")
+            return self._get_default_plan(page_understanding)
+
+        if not any(c in raw for c in ['{', '[']):
+            print(f"[Stage2] LLM response contains no JSON structure — using fallback")
+            print(f"[Stage2] Response preview: {raw[:200]}")
+            return self._get_default_plan(page_understanding)
+
         print(f"[AgenticOrchestrator] Parsing Stage 2 response ({len(raw)} chars)")
         print(f"[AgenticOrchestrator] Preview: {raw[:150].strip()}")
 
+        # Step 1: Attempt JSON repair first
+        repaired_text = self._repair_llm_json(raw)
+        
+        # Step 2: Try parsing the repaired text first
+        try:
+            parsed = json.loads(repaired_text)
+            print("[AgenticOrchestrator] JSON repair succeeded")
+            return self._validate_plan(parsed, page_understanding)
+        except json.JSONDecodeError as e:
+            print(f"[AgenticOrchestrator] Repair attempt failed: {e}")
+
+        # Step 3: Then run existing parsing strategies on repaired text
+        # (pass repaired_text instead of raw_response to all strategies)
+        raw = repaired_text
+        
         # Strategy 1: Direct JSON parse
         try:
             parsed = json.loads(raw)
@@ -1415,16 +1848,53 @@ CONFIDENCE:
         except json.JSONDecodeError as exc:
             print(f"[AgenticOrchestrator] Strategy 5 failed: {exc}")
 
-        # All strategies failed  save for debugging
-        print("[AgenticOrchestrator]  All 5 parsing strategies failed!")
+        # Strategy 6: Aggressive truncation recovery
+        # Find the last position where a complete key-value pair ended
+        # by looking for the pattern: "key": [... complete array ...]
+        # Cut there and close all open brackets
         try:
-            with open("failed_llm_response.txt", "w", encoding="utf-8") as fh:
-                fh.write(raw)
-            print("[AgenticOrchestrator] Raw response saved to failed_llm_response.txt")
+            # Find all positions where top-level arrays close
+            depth = 0
+            last_safe_pos = 0
+            in_str = False
+            esc = False
+            
+            for idx, ch in enumerate(raw):
+                if esc:
+                    esc = False
+                    continue
+                if ch == '\\':
+                    esc = True
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    continue
+                if in_str:
+                    continue
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 1:
+                        last_safe_pos = idx
+            
+            if last_safe_pos > len(raw) // 3:
+                truncated = raw[:last_safe_pos + 1].rstrip(',') + '\n}'
+                parsed = json.loads(truncated)
+                print("[AgenticOrchestrator] Strategy 6 (aggressive truncation) succeeded")
+                return self._validate_plan(parsed, page_understanding)
         except Exception:
             pass
 
-        print("[AgenticOrchestrator]   Using context-aware default test plan as fallback")
+        # Step 4: If all strategies fail, log clearly and use fallback
+        print("[AgenticOrchestrator] WARNING: Stage 2 LLM returned unparseable JSON. "
+              "Running fallback plan. Consider checking failed_llm_response.txt for LLM output.")
+        try:
+            with open("failed_llm_response.txt", "w", encoding="utf-8") as fh:
+                fh.write(raw)
+        except Exception:
+            pass
+
         return self._get_default_plan(page_understanding)
 
     def _validate_plan(self, plan: object, page_understanding: Optional[dict] = None) -> dict:
@@ -1484,6 +1954,7 @@ CONFIDENCE:
         print(f"  purposes map : {len(semantic_mapping)}")
 
         plan: dict = {
+            "_is_fallback":      True,
             "visual_tests":      [],
             "functional_tests":  [],
             "interaction_tests": [],
@@ -1559,10 +2030,13 @@ CONFIDENCE:
 
         # Valid submission test (uses AI-mapped field names)
         if semantic_mapping:
-            test_data = {
-                fn: self._get_default_value_for_purpose(p)
-                for fn, p in semantic_mapping.items()
-            }
+            test_data = {}
+            for fn, p in semantic_mapping.items():
+                if p == "form_checkbox":
+                    test_data[fn] = True
+                else:
+                    test_data[fn] = self._get_default_value_for_purpose(p)
+
             plan["functional_tests"].append({
                 "test_id":          f"f{fid}",
                 "test_type":        "valid_input",
@@ -1708,3 +2182,26 @@ CONFIDENCE:
 
         print("[AgenticOrchestrator] Could not parse JSON response")
         return _fallback
+
+
+if __name__ == "__main__":
+    orch = AgenticOrchestrator.__new__(AgenticOrchestrator)
+
+    test_cases = [
+        # JS repeat hallucination
+        '{"test_data": {"message": "A" + "A".repeat(800)}}',
+        # JS concatenation
+        '{"expected_behavior": "test" + " more text"}',
+        # Already clean
+        '{"value": "clean string"}',
+    ]
+
+    print("=== _sanitize_js_expressions unit tests ===")
+    import json as _json
+    for case in test_cases:
+        result = orch._sanitize_js_expressions(case)
+        try:
+            _json.loads(result)
+            print(f"PASS: {case[:60]}...")
+        except Exception as e:
+            print(f"FAIL [{e}]: {result[:100]}")

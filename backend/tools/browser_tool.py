@@ -130,7 +130,31 @@ class BrowserTool:
             page.on("requestfailed", _on_request_failed)
 
             print("[BrowserTool] Navigating (networkidle)…")
-            response = page.goto(url, wait_until="networkidle", timeout=30_000)
+            # Attempt 1: Try networkidle with extended timeout
+            response = None
+            try:
+                response = page.goto(
+                    url, 
+                    wait_until="networkidle", 
+                    timeout=60_000  # Increased from 30s to 60s
+                )
+                print("[BrowserTool] Page loaded via networkidle")
+            except Exception as e:
+                print(f"[BrowserTool] networkidle timeout — trying domcontentloaded fallback")
+                try:
+                    # Attempt 2: Fall back to domcontentloaded (faster, less strict)
+                    response = page.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=60_000
+                    )
+                    # Wait a bit more for JS to settle
+                    page.wait_for_timeout(3_000)
+                    print("[BrowserTool] Page loaded via domcontentloaded fallback")
+                except Exception as e2:
+                    print(f"[BrowserTool] Both load strategies failed: {e2}")
+                    # Still try to continue — page may be partially loaded
+                    pass
             page.wait_for_load_state("domcontentloaded")
 
             status_code: Optional[int] = response.status if response else None

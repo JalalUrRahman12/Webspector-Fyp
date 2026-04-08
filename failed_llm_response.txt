@@ -1,0 +1,115 @@
+{
+  "visual_tests": [
+    {
+      "test_id": "v1",
+      "test_name": "Verify Contact Form Layout and Readability",
+      "test_description": "Check if all form fields (name, email, phone, subject, message, newsletter), labels, and the submit button are correctly aligned, visible, and readable on various screen sizes.",
+      "why_important": "Ensures a professional appearance and ease of use for the primary user goal.",
+      "priority": "high"
+    },
+    {
+      "test_id": "v2",
+      "test_name": "Submit Button Visibility and Styling",
+      "test_description": "Confirm the 'Submit' button is clearly visible, appropriately sized, and styled to indicate its clickable nature, positioned logically at the end of the form.",
+      "why_important": "Crucial for users to complete their inquiry; poor visibility can hinder goal completion.",
+      "priority": "high"
+    }
+  ],
+  "functional_tests": [
+    {
+      "test_id": "f1",
+      "test_type": "invalid_input",
+      "test_name": "CONFIRM BUG: Email field accepts invalid format (type='text')",
+      "target_element": "email",
+      "test_data": {
+        "email": "not-an-email",
+        "message": "Testing the email field's type='text' bug with an invalid email address."
+      },
+      "expected_behavior": "The form should allow submission without browser-level email validation errors, confirming the type='text' bug. A success message or redirect should occur.",
+      "why_critical": "Directly confirms the identified semantic bug where the browser does not enforce email format validation, potentially leading to invalid data."
+    },
+    {
+      "test_id": "f2",
+      "test_type": "empty_submission",
+      "test_name": "Submit form with all optional fields empty",
+      "target_element": "form",
+      "test_data": {},
+      "expected_behavior": "The form should submit successfully as all fields are marked 'optional', or display a generic success message. No client-side validation errors should appear.",
+      "why_critical": "Verifies that the 'optional' attribute for all fields is correctly handled, allowing users to submit minimal or no information if desired."
+    },
+    {
+      "test_id": "f3",
+      "test_type": "valid_input",
+      "test_name": "Successful submission with core fields filled",
+      "target_element": "form",
+      "test_data": {
+        "fullName": "Test User",
+        "email": "test.user@example.com",
+        "subject": "General Inquiry",
+        "message": "This is a valid test message for a successful submission."
+      },
+      "expected_behavior": "The form should submit successfully, display a clear success message, or redirect to a confirmation page, indicating the user's inquiry was sent.",
+      "why_critical": "Verifies the primary user goal of sending a message can be achieved with valid, complete data."
+    }
+  ],
+  "interaction_tests": [
+    {
+      "test_id": "i1",
+      "interaction_type": "select",
+      "test_name": "Select an option from the 'Subject' dropdown",
+      "target": "subject",
+      "action_description": "Click the 'subject' dropdown and select a valid option from the list.",
+      "verify_result": "The dropdown's displayed value should update to the selected option, and no errors should occur.",
+      "why_test": "Ensures the 'Subject' dropdown, a critical element for categorizing inquiries, is fully functional and interactive."
+    },
+    {
+      "test_id": "i2",
+      "interaction_type": "click",
+      "test_name": "Toggle 'Newsletter' checkbox",
+      "target": "newsletter",
+      "action_description": "Click the 'newsletter' checkbox to check it, then click it again to uncheck it.",
+      "verify_result": "The checkbox state should accurately toggle between checked and unchecked with each click.",
+      "why_test": "Verifies the interactive functionality of the checkbox, ensuring users can control their newsletter subscription preference."
+    }
+  ],
+  "edge_cases": [
+    {
+      "test_id": "e1",
+      "test_name": "Submit very long message in textarea",
+      "scenario_description": "Enter a very long string (e.g., 5000 characters) into the 'message' textarea field.",
+      "test_data": {
+        "message": "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. \".repeat(100)\n      },\n      \"expected_behavior": "The textarea should handle the input without UI overflow, performance degradation, or backend errors upon submission. The full message should be stored correctly.",
+      "severity_if_fails": "medium"
+    },
+    {
+      "test_id": "e2",
+      "test_name": "Special characters in Full Name field",
+      "scenario_description": "Enter a string containing various special characters and emojis into the 'fullName' field.",
+      "test_data": {
+        "fullName": "Jöhn Dœ!@#$%^&*()_+-=[]{}|;:'\",.<>/?`~` 😊"
+      },
+      "expected_behavior": "The input should be accepted and displayed correctly both on the frontend and stored accurately in the backend without corruption or errors.",
+      "severity_if_fails": "minor"
+    }
+  ],
+  "security_tests": [
+    {
+      "test_id": "s1",
+      "test_name": "XSS injection in Message Textarea",
+      "injection_type": "xss",
+      "test_payload": "<script>alert('XSS Vulnerability Detected!')</script>",
+      "target_field": "message",
+      "expected_behavior": "The script should be escaped, sanitized, or rejected by the server, preventing execution in the browser. No alert box should appear.",
+      "severity_if_vulnerable": "critical"
+    },
+    {
+      "test_id": "s2",
+      "test_name": "SQL Injection attempt in Full Name field",
+      "injection_type": "sql_injection",
+      "test_payload": "' OR 1=1; --",
+      "target_field": "fullName",
+      "expected_behavior": "The backend should properly escape or reject the input, preventing it from being interpreted as a SQL command. No database errors or unexpected data access should occur.",
+      "severity_if_vulnerable": "critical"
+    }
+  ]
+}

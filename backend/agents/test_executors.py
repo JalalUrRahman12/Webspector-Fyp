@@ -230,6 +230,27 @@ class TestExecutor:
 
                 result["completed_at"] = datetime.utcnow().isoformat()
                 results.append(result)
+            
+            # Run duplicate submit test on a fresh page
+            dup_page = browser.new_page()
+            try:
+                dup_page.goto(url, wait_until="networkidle", timeout=30000)
+                dup_page.wait_for_timeout(1000)
+                dup_result = self._test_duplicate_submit(dup_page, url)
+                results.append(dup_result)
+                print(f"  [Interaction] Duplicate submit prevention test")
+            except Exception as exc:
+                results.append({
+                    "test_id": "dup_submit",
+                    "test_name": "Duplicate submit prevention",
+                    "category": "interaction",
+                    "status": "error",
+                    "error": str(exc),
+                    "observations": [],
+                })
+            finally:
+                dup_page.close()
+
             browser.close()
 
         return results
@@ -293,6 +314,46 @@ class TestExecutor:
                         if not filled:
                             result["observations"].append(
                                 f"Could not locate field '{field}'"
+                            )
+
+                        # Discover all text-like fields on the page
+                        all_text_fields = page.evaluate("""
+                            () => Array.from(document.querySelectorAll(
+                                'input[type="text"], input[type="email"], '
+                                + 'input[type="tel"], input[type="url"], '
+                                + 'input[type="number"], textarea'
+                            )).map(el => ({
+                                name: el.name || '',
+                                id: el.id || '',
+                                tagName: el.tagName.toLowerCase(),
+                                type: el.type || el.tagName.toLowerCase()
+                            }))
+                        """)
+                        
+                        # Run max length check on each field
+                        max_length_results = []
+                        long_test_value = "A" * 1000
+                        
+                        for fi in all_text_fields:
+                            if fi.get("name") or fi.get("id"):
+                                check = self._check_max_length_enforcement(
+                                    page, fi, long_test_value
+                                )
+                                max_length_results.append(check)
+                        
+                        # Add to result
+                        result["max_length_checks"] = max_length_results
+                        
+                        # Count fields with no limit enforced
+                        no_limit_fields = [
+                            r for r in max_length_results 
+                            if r.get("no_limit_enforced")
+                        ]
+                        if no_limit_fields:
+                            result["observations"].append(
+                                f"ISSUE: {len(no_limit_fields)} field(s) have no "
+                                f"maximum character limit enforced: "
+                                f"{[r['field_name'] for r in no_limit_fields]}"
                             )
 
                         # Try submitting to see page response
@@ -382,6 +443,9 @@ class TestExecutor:
                         result = {**result, **self._test_sql_injection(page, test, tid, name)}
 
                     elif payload and target_field:  # xss (default)
+                        # Attach P2 listeners for console/network before we submit anything
+                        captured = self._setup_submission_listeners(page)
+                        
                         # Set up dialog handler
                         xss_fired = {"value": False}
 
@@ -419,6 +483,42 @@ class TestExecutor:
                         except Exception:
                             pass
 
+                        # Capture post-submission logs generically
+                        post_obs = self._observe_post_submission(
+                            page,
+                            pre_fill_data=test.get("test_data", {}),
+                            captured=captured
+                        )
+                        result["post_submission"] = post_obs
+
+                        # Check if XSS payload appeared in console output
+                        # This catches cases where payload is logged unescaped
+                        # without triggering a DOM reflection or alert
+                        console_logs = post_obs.get("console_logs", [])
+                        console_errors = post_obs.get("console_errors", [])
+                        all_console = console_logs + console_errors
+                        
+                        payload_in_console = any(
+                            payload in entry.get("text", "") or
+                            # Also check for partial payload signatures
+                            # e.g. "alert(" or "<script" appearing in console
+                            any(
+                                sig in entry.get("text", "")
+                                for sig in self._extract_payload_signatures(payload)
+                            )
+                            for entry in all_console
+                        )
+                        
+                        if payload_in_console:
+                            result["vulnerability_found"] = True
+                            result["status"] = "fail"
+                            result["observations"].append(
+                                "XSS payload found in browser console output — "
+                                "data is being logged unescaped. If this console "
+                                "data is ever rendered in a dashboard or admin panel "
+                                "without sanitization, XSS will execute."
+                            )
+
                         if payload in page.content():
                             result["vulnerability_found"] = True
                             result["status"] = "fail"
@@ -444,6 +544,396 @@ class TestExecutor:
             browser.close()
 
         return results
+
+    def execute_accessibility_tests(
+        self, url: str
+    ) -> List[dict]:
+        """
+        Run generic accessibility checks on any webpage.
+        
+        Checks keyboard navigation, focus indicators, label
+        associations, ARIA attributes, and button accessibility.
+        
+        Zero hardcoding — all checks use universal HTML/ARIA
+        standards that apply to any website.
+        
+        Returns list of result dicts, one per check category.
+        """
+        results = []
+        
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            
+            try:
+                page.goto(url, wait_until="networkidle", timeout=30_000)
+                page.wait_for_timeout(1_000)
+                
+                # ── CHECK 1: Keyboard Navigation ──────────────────────
+                keyboard_result = {
+                    "test_id": "a1",
+                    "test_name": "Keyboard navigation — Tab order",
+                    "category": "accessibility",
+                    "started_at": datetime.utcnow().isoformat(),
+                    "status": "pass",
+                    "observations": [],
+                }
+                try:
+                    # Count all focusable elements
+                    focusable_count = page.evaluate("""
+                        () => document.querySelectorAll(
+                            'a[href], button:not([disabled]), '
+                            + 'input:not([disabled]):not([type="hidden"]), '
+                            + 'select:not([disabled]), '
+                            + 'textarea:not([disabled]), '
+                            + '[tabindex]:not([tabindex="-1"])'
+                        ).length
+                    """)
+                    
+                    if focusable_count == 0:
+                        keyboard_result["status"] = "fail"
+                        keyboard_result["failure_reason"] = (
+                            "No focusable elements found — "
+                            "keyboard navigation impossible"
+                        )
+                    else:
+                        keyboard_result["observations"].append(
+                            f"Found {focusable_count} keyboard-focusable elements"
+                        )
+                        
+                        # Tab through first 5 elements and check focus works
+                        focused_elements = []
+                        for _ in range(min(5, focusable_count)):
+                            page.keyboard.press("Tab")
+                            page.wait_for_timeout(100)
+                            focused = page.evaluate("""
+                                () => {
+                                    const el = document.activeElement;
+                                    return el ? {
+                                        tag: el.tagName,
+                                        type: el.type || '',
+                                        name: el.name || '',
+                                        id: el.id || ''
+                                    } : null;
+                                }
+                            """)
+                            if focused and focused.get("tag") != "BODY":
+                                focused_elements.append(focused)
+                        
+                        if len(focused_elements) > 0:
+                            keyboard_result["observations"].append(
+                                f"Tab navigation working — "
+                                f"{len(focused_elements)} elements received focus"
+                            )
+                        else:
+                            keyboard_result["status"] = "fail"
+                            keyboard_result["failure_reason"] = (
+                                "Tab key did not move focus to any elements"
+                            )
+                
+                except Exception as exc:
+                    keyboard_result["status"] = "error"
+                    keyboard_result["error"] = str(exc)
+                
+                keyboard_result["completed_at"] = datetime.utcnow().isoformat()
+                results.append(keyboard_result)
+                
+                # ── CHECK 2: Focus Indicators ─────────────────────────
+                focus_result = {
+                    "test_id": "a2",
+                    "test_name": "Focus indicators — visual highlight on Tab",
+                    "category": "accessibility",
+                    "started_at": datetime.utcnow().isoformat(),
+                    "status": "pass",
+                    "observations": [],
+                }
+                try:
+                    # Check if any element has outline:none or outline:0
+                    # which removes the default focus ring
+                    outline_removed = page.evaluate("""
+                        () => {
+                            const elements = document.querySelectorAll('*');
+                            const problematic = [];
+                            for (const el of elements) {
+                                const style = window.getComputedStyle(el);
+                                const outline = style.outline || '';
+                                const outlineWidth = style.outlineWidth || '';
+                                if (
+                                    (outline.includes('none') || 
+                                     outlineWidth === '0px') &&
+                                    (el.matches('a, button, input, select, '
+                                    + 'textarea, [tabindex]'))
+                                ) {
+                                    problematic.push({
+                                        tag: el.tagName,
+                                        id: el.id || '',
+                                        name: el.name || ''
+                                    });
+                                }
+                            }
+                            return problematic.slice(0, 10);
+                        }
+                    """)
+                    
+                    if outline_removed and len(outline_removed) > 0:
+                        focus_result["status"] = "fail"
+                        focus_result["failure_reason"] = (
+                            f"{len(outline_removed)} interactive element(s) "
+                            f"have outline removed — focus indicator missing "
+                            f"for keyboard users"
+                        )
+                        focus_result["observations"].append(
+                            f"Elements without focus ring: "
+                            f"{outline_removed[:3]}"
+                        )
+                    else:
+                        focus_result["observations"].append(
+                            "No elements found with focus indicators removed"
+                        )
+                
+                except Exception as exc:
+                    focus_result["status"] = "error"
+                    focus_result["error"] = str(exc)
+                
+                focus_result["completed_at"] = datetime.utcnow().isoformat()
+                results.append(focus_result)
+                
+                # ── CHECK 3: Form Label Association ───────────────────
+                label_result = {
+                    "test_id": "a3",
+                    "test_name": "Form labels — inputs associated with labels",
+                    "category": "accessibility",
+                    "started_at": datetime.utcnow().isoformat(),
+                    "status": "pass",
+                    "observations": [],
+                }
+                try:
+                    label_issues = page.evaluate("""
+                        () => {
+                            const inputs = document.querySelectorAll(
+                                'input:not([type="hidden"]):not([type="submit"])'
+                                + ':not([type="button"]), textarea, select'
+                            );
+                            const issues = [];
+                            
+                            for (const input of inputs) {
+                                const id = input.id;
+                                const hasLabel = id && 
+                                    document.querySelector(
+                                        'label[for="' + id + '"]'
+                                    );
+                                const hasAriaLabel = 
+                                    input.getAttribute('aria-label') ||
+                                    input.getAttribute('aria-labelledby');
+                                const hasTitle = input.getAttribute('title');
+                                
+                                if (!hasLabel && !hasAriaLabel && !hasTitle) {
+                                    issues.push({
+                                        tag: input.tagName,
+                                        type: input.type || '',
+                                        name: input.name || '',
+                                        id: id || ''
+                                    });
+                                }
+                            }
+                            return issues;
+                        }
+                    """)
+                    
+                    if label_issues and len(label_issues) > 0:
+                        label_result["status"] = "fail"
+                        label_result["failure_reason"] = (
+                            f"{len(label_issues)} input field(s) have no "
+                            f"associated label, aria-label, or title — "
+                            f"screen readers cannot identify these fields"
+                        )
+                        label_result["observations"].append(
+                            f"Unlabeled inputs: {label_issues[:5]}"
+                        )
+                    else:
+                        label_result["observations"].append(
+                            "All input fields have associated labels or "
+                            "ARIA attributes"
+                        )
+                
+                except Exception as exc:
+                    label_result["status"] = "error"
+                    label_result["error"] = str(exc)
+                
+                label_result["completed_at"] = datetime.utcnow().isoformat()
+                results.append(label_result)
+                
+                # ── CHECK 4: ARIA Required Attributes ─────────────────
+                aria_result = {
+                    "test_id": "a4",
+                    "test_name": "ARIA — required fields marked aria-required",
+                    "category": "accessibility",
+                    "started_at": datetime.utcnow().isoformat(),
+                    "status": "pass",
+                    "observations": [],
+                }
+                try:
+                    aria_issues = page.evaluate("""
+                        () => {
+                            const required = document.querySelectorAll(
+                                '[required]'
+                            );
+                            const missing_aria = [];
+                            
+                            for (const el of required) {
+                                const hasAriaRequired = 
+                                    el.getAttribute('aria-required') === 'true';
+                                if (!hasAriaRequired) {
+                                    missing_aria.push({
+                                        tag: el.tagName,
+                                        name: el.name || '',
+                                        id: el.id || ''
+                                    });
+                                }
+                            }
+                            return {
+                                total_required: required.length,
+                                missing_aria_required: missing_aria
+                            };
+                        }
+                    """)
+                    
+                    total = aria_issues.get("total_required", 0)
+                    missing = aria_issues.get("missing_aria_required", [])
+                    
+                    if total == 0:
+                        aria_result["observations"].append(
+                            "No required fields found via HTML required attribute"
+                        )
+                    elif missing and len(missing) > 0:
+                        aria_result["status"] = "fail"
+                        aria_result["failure_reason"] = (
+                            f"{len(missing)} required field(s) missing "
+                            f"aria-required='true' — screen readers may not "
+                            f"announce these as required"
+                        )
+                        aria_result["observations"].append(
+                            f"Fields missing aria-required: {missing[:5]}"
+                        )
+                    else:
+                        aria_result["observations"].append(
+                            f"All {total} required fields have aria-required"
+                        )
+                
+                except Exception as exc:
+                    aria_result["status"] = "error"
+                    aria_result["error"] = str(exc)
+                
+                aria_result["completed_at"] = datetime.utcnow().isoformat()
+                results.append(aria_result)
+                
+                # ── CHECK 5: Button Accessible Names ──────────────────
+                button_result = {
+                    "test_id": "a5",
+                    "test_name": "Buttons — accessible names for screen readers",
+                    "category": "accessibility",
+                    "started_at": datetime.utcnow().isoformat(),
+                    "status": "pass",
+                    "observations": [],
+                }
+                try:
+                    button_issues = page.evaluate("""
+                        () => {
+                            const buttons = document.querySelectorAll(
+                                'button, input[type="submit"], '
+                                + 'input[type="button"], [role="button"]'
+                            );
+                            const issues = [];
+                            
+                            for (const btn of buttons) {
+                                const text = (
+                                    btn.innerText || 
+                                    btn.value || 
+                                    btn.getAttribute('aria-label') ||
+                                    btn.getAttribute('title') || ''
+                                ).trim();
+                                
+                                if (!text) {
+                                    issues.push({
+                                        tag: btn.tagName,
+                                        id: btn.id || '',
+                                        type: btn.type || ''
+                                    });
+                                }
+                            }
+                            return {
+                                total: buttons.length,
+                                issues: issues
+                            };
+                        }
+                    """)
+                    
+                    total = button_issues.get("total", 0)
+                    issues = button_issues.get("issues", [])
+                    
+                    if issues and len(issues) > 0:
+                        button_result["status"] = "fail"
+                        button_result["failure_reason"] = (
+                            f"{len(issues)} button(s) have no accessible "
+                            f"name — screen readers cannot describe "
+                            f"their purpose"
+                        )
+                    else:
+                        button_result["observations"].append(
+                            f"All {total} button(s) have accessible names"
+                        )
+                
+                except Exception as exc:
+                    button_result["status"] = "error"
+                    button_result["error"] = str(exc)
+                
+                button_result["completed_at"] = datetime.utcnow().isoformat()
+                results.append(button_result)
+            
+            except Exception as exc:
+                results.append({
+                    "test_id": "a_error",
+                    "test_name": "Accessibility tests",
+                    "category": "accessibility",
+                    "status": "error",
+                    "error": str(exc),
+                    "observations": [],
+                    "completed_at": datetime.utcnow().isoformat(),
+                })
+            finally:
+                page.close()
+                browser.close()
+        
+        return results
+
+    def _extract_payload_signatures(self, payload: str) -> list:
+        """
+        Extract short, distinctive substrings from an XSS payload
+        that would only appear if the payload was reflected unescaped.
+        
+        Generic — works for any payload type, not just script tags.
+        Avoids false positives from normal page content.
+        """
+        import re
+        signatures = []
+        
+        # Extract content inside angle brackets: <script>, <img>, etc.
+        tags = re.findall(r'<([a-zA-Z][^>]{0,30}?)>', payload)
+        for tag in tags:
+            if len(tag) > 3:
+                signatures.append('<' + tag[:20])
+        
+        # Extract function calls: alert(...), eval(...), etc.
+        calls = re.findall(r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(', payload)
+        for call in calls:
+            if call not in ('function', 'if', 'for', 'while'):
+                signatures.append(call + '(')
+        
+        # Extract event handlers: onerror=, onload=, etc.
+        events = re.findall(r'(on[a-zA-Z]+\s*=)', payload)
+        signatures.extend(events)
+        
+        return signatures
 
     def _test_https(self, page: Page, url: str, tid: str, name: str) -> dict:
         """Check HTTPS enforcement and mixed content."""
@@ -554,6 +1044,270 @@ class TestExecutor:
             "status": status, "observations": observations,
             "vulnerability_found": status == "fail",
         }
+
+    def _check_max_length_enforcement(
+        self, page, field_info: dict, long_value: str
+    ) -> dict:
+        """
+        Check if a text input field enforces a maximum character limit.
+        
+        Tests THREE things generically:
+        1. Does the HTML have a maxlength attribute?
+        2. If maxlength exists, does it actually truncate input?
+        3. If no maxlength, does the form accept unreasonably
+           long input (1000+ chars) without any validation?
+        
+        Generic — works for any input or textarea on any website.
+        """
+        result = {
+            "field_name": field_info.get("name", "unknown"),
+            "has_maxlength": False,
+            "maxlength_value": None,
+            "input_was_truncated": False,
+            "accepted_long_input": False,
+            "no_limit_enforced": False,
+            "observations": [],
+        }
+        
+        fname = field_info.get("name", "")
+        fid = field_info.get("id", "")
+        tag = field_info.get("tagName", "input").lower()
+        
+        # Build selector
+        selector = None
+        for sel in [
+            f'{tag}[name="{fname}"]' if fname else None,
+            f'#{fid}' if fid else None,
+        ]:
+            if sel:
+                try:
+                    if page.query_selector(sel):
+                        selector = sel
+                        break
+                except Exception:
+                    continue
+        
+        if not selector:
+            result["observations"].append(f"Could not locate field")
+            return result
+        
+        try:
+            # Check 1: Does HTML maxlength attribute exist?
+            maxlength = page.get_attribute(selector, "maxlength")
+            if maxlength and maxlength.isdigit():
+                result["has_maxlength"] = True
+                result["maxlength_value"] = int(maxlength)
+                result["observations"].append(
+                    f"maxlength attribute found: {maxlength}"
+                )
+                
+                # Check 2: Does it actually truncate?
+                test_value = "A" * (int(maxlength) + 100)
+                page.fill(selector, test_value, timeout=2000)
+                actual_value = page.input_value(selector, timeout=1000)
+                
+                if len(actual_value) <= int(maxlength):
+                    result["input_was_truncated"] = True
+                    result["observations"].append(
+                        f"Input correctly truncated to {len(actual_value)} chars"
+                    )
+                else:
+                    result["observations"].append(
+                        f"WARNING: maxlength attribute present but input "
+                        f"NOT truncated — {len(actual_value)} chars accepted"
+                    )
+            else:
+                result["observations"].append(
+                    "No maxlength attribute found on field"
+                )
+                
+                # Check 3: Does form accept unreasonably long input?
+                page.fill(selector, long_value, timeout=2000)
+                actual_value = page.input_value(selector, timeout=1000)
+                
+                if len(actual_value) >= 500:
+                    result["accepted_long_input"] = True
+                    result["no_limit_enforced"] = True
+                    result["observations"].append(
+                        f"No limit enforced — field accepted "
+                        f"{len(actual_value)} characters"
+                    )
+                else:
+                    result["observations"].append(
+                        f"Field accepted {len(actual_value)} chars"
+                    )
+        
+        except Exception as exc:
+            result["observations"].append(f"Check error: {exc}")
+        
+        return result
+
+    def _test_duplicate_submit(self, page, url: str) -> dict:
+        """
+        Test if form prevents duplicate submissions from rapid 
+        double-clicking the submit button.
+        
+        Generic — detects any of these prevention mechanisms:
+        - Button becomes disabled after first click
+        - Button text/state changes (loading indicator)
+        - Only one network request fires
+        - Form enters a non-interactive loading state
+        
+        Works on any website with any submit button.
+        """
+        result = {
+            "test_id": "dup_submit",
+            "test_name": "Duplicate submit prevention",
+            "category": "interaction",
+            "started_at": datetime.utcnow().isoformat(),
+            "status": "pass",
+            "duplicate_prevented": False,
+            "prevention_mechanism": None,
+            "observations": [],
+        }
+        
+        try:
+            # Set up network request counter
+            request_count = {"value": 0}
+            
+            def on_request(req):
+                if req.method in ("POST", "PUT", "PATCH"):
+                    request_count["value"] += 1
+            
+            page.on("request", on_request)
+            
+            # Find submit button generically
+            submit_selector = self._find_submit_button(page)
+            if not submit_selector:
+                result["status"] = "skipped"
+                result["observations"].append(
+                    "No submit button found — skipping"
+                )
+                return result
+            
+            # Check initial button state
+            # use backticks to avoid quote escaping issues with the selector
+            initial_disabled = page.evaluate(
+                f"document.querySelector(`{submit_selector}`)?.disabled || false"
+            )
+            
+            # Rapid double click
+            try:
+                page.click(submit_selector, timeout=3000)
+                page.wait_for_timeout(100)  # 100ms gap
+                page.click(submit_selector, timeout=3000)
+            except Exception:
+                pass
+            
+            page.wait_for_timeout(2000)
+            
+            # Check 1: Is submit button now in any non-interactive state?
+            button_state = page.evaluate("""
+                () => {
+                    const selectors = [
+                        'button[type="submit"]',
+                        'input[type="submit"]',
+                        '[role="button"]'
+                    ];
+                    for (const sel of selectors) {
+                        const btn = document.querySelector(sel);
+                        if (!btn) continue;
+                        
+                        // Check disabled attribute
+                        if (btn.disabled) return 'disabled';
+                        
+                        // Check aria-disabled
+                        if (btn.getAttribute('aria-disabled') === 'true')
+                            return 'aria-disabled';
+                        
+                        // Check any loading/submitting related class
+                        const cls = (btn.className || '').toLowerCase();
+                        const loadingPatterns = [
+                            'load', 'submit', 'sending', 'pending',
+                            'processing', 'waiting', 'spinner'
+                        ];
+                        for (const p of loadingPatterns) {
+                            if (cls.includes(p)) return 'loading-class';
+                        }
+                        
+                        // Check if button text changed (e.g. "Submit" -> "Sending...")
+                        const originalText = btn.textContent || btn.value || '';
+                        if (originalText.toLowerCase().includes('send') ||
+                            originalText.toLowerCase().includes('load') ||
+                            originalText.toLowerCase().includes('wait') ||
+                            originalText.toLowerCase().includes('process')) {
+                            return 'text-changed';
+                        }
+                        
+                        // Check opacity/pointer-events (visual disable)
+                        const style = window.getComputedStyle(btn);
+                        if (style.pointerEvents === 'none') return 'pointer-none';
+                        if (parseFloat(style.opacity) < 0.5) return 'opacity-reduced';
+                    }
+                    return 'interactive';
+                }
+            """)
+            
+            # Check 2: Was there any visual change after first click?
+            # (spinner, loading overlay, any DOM change)
+            visual_changed = page.evaluate("""
+                () => {
+                    // Look for any loading indicator that appeared
+                    const loadingSelectors = [
+                        '[class*="load"]', '[class*="spin"]',
+                        '[class*="overlay"]', '[class*="progress"]',
+                        '[aria-busy="true"]', '[class*="pending"]'
+                    ];
+                    return loadingSelectors.some(sel => 
+                        document.querySelector(sel) !== null
+                    );
+                }
+            """)
+            
+            post_count = request_count["value"]
+            
+            # Determine result with improved logic
+            if button_state != 'interactive':
+                result["duplicate_prevented"] = True
+                result["prevention_mechanism"] = f"button_{button_state}"
+                result["status"] = "pass"
+                result["observations"].append(
+                    f"Submit button entered '{button_state}' state — "
+                    f"duplicate submit prevented"
+                )
+            elif visual_changed:
+                result["duplicate_prevented"] = True  
+                result["prevention_mechanism"] = "loading_indicator"
+                result["status"] = "pass"
+                result["observations"].append(
+                    "Loading indicator appeared — duplicate submit prevented"
+                )
+            elif post_count <= 1:
+                result["duplicate_prevented"] = True
+                result["prevention_mechanism"] = "single_request_only"
+                result["status"] = "pass"
+                result["observations"].append(
+                    f"Only {post_count} POST request(s) fired — "
+                    f"duplicate submit prevented at network level"
+                )
+            else:
+                result["duplicate_prevented"] = False
+                result["status"] = "fail"
+                result["failure_reason"] = (
+                    f"Double-click sent {post_count} POST requests — "
+                    f"no duplicate prevention detected"
+                )
+            
+            result["observations"].append(
+                f"POST requests fired: {post_count}"
+            )
+        
+        except Exception as exc:
+            result["status"] = "error"
+            result["error"] = str(exc)
+        
+        result["completed_at"] = datetime.utcnow().isoformat()
+        return result
 
     # ------------------------------------------------------------------
     # Functional test helpers
@@ -1159,32 +1913,46 @@ class TestExecutor:
             
             # Determine overall success signal
             ui = success_signal
-            if ui.get("alert_messages"):
+  
+            # Determine if there is VISIBLE human-readable confirmation
+            has_visible_confirmation = bool(
+                ui.get("alert_messages") or 
+                ui.get("has_positive_text")
+            )
+            
+            # Redirect and fields_cleared are technical signals only
+            # They do NOT constitute visible user feedback
+            is_technical_success = (
+                ui.get("url_changed") or 
+                ui.get("fields_cleared")
+            )
+            
+            if has_visible_confirmation:
                 observation["success_signal"] = {
-                    "type": "notification_element",
-                    "message": ui["alert_messages"][0],
+                    "type": "visible_confirmation",
                     "detected": True,
+                    "has_visible_confirmation": True,
+                    "message": ui.get("alert_messages", [""])[0] if 
+                               ui.get("alert_messages") else "positive text found",
                 }
-            elif ui.get("has_positive_text") and not ui.get("has_negative_text"):
+            elif is_technical_success:
+                # Form technically submitted but no visible feedback to user
                 observation["success_signal"] = {
-                    "type": "positive_page_text",
+                    "type": "technical_only",
                     "detected": True,
-                }
-            elif ui.get("url_changed"):
-                observation["success_signal"] = {
-                    "type": "redirect",
-                    "detected": True,
-                }
-            elif ui.get("fields_cleared") and not ui.get("form_still_visible"):
-                observation["success_signal"] = {
-                    "type": "form_hidden_and_cleared",
-                    "detected": True,
+                    "has_visible_confirmation": False,
+                    "note": "Form submitted (redirect/fields cleared) but NO "
+                            "visible confirmation message shown to user. "
+                            "This is a UX bug — users cannot confirm their "
+                            "submission was successful.",
                 }
             else:
                 observation["success_signal"] = {
                     "type": "none_detected",
                     "detected": False,
-                    "note": "Form submitted but no recognizable success indicator found. This is a potential UX bug."
+                    "has_visible_confirmation": False,
+                    "note": "Form submitted but no recognizable success "
+                            "indicator found. Possible silent failure.",
                 }
 
         except Exception as exc:
@@ -1261,6 +2029,7 @@ class TestExecutor:
                 "user_website":    "https://example.com",
                 "user_password":   "SecurePass123!",
                 "user_username":   "testuser",
+                "form_checkbox":   True,
             }
             if semantic_purpose in purpose_map:
                 return purpose_map[semantic_purpose]
@@ -1314,7 +2083,10 @@ class TestExecutor:
         fname  = field_info.get("name", "")
         fid    = field_info.get("id", "")
         tag    = field_info.get("tagName", "input").lower()
+        ftype  = field_info.get("type", "text").lower()
         is_sel = tag == "select"
+        is_chk = ftype == "checkbox"
+        is_tel = ftype == "tel"
 
         # Build candidate selectors — most-specific first
         selectors: List[str] = []
@@ -1334,8 +2106,34 @@ class TestExecutor:
             try:
                 if is_sel:
                     page.select_option(sel, index=1, timeout=1_000)
+                elif is_chk:
+                    # For checkbox: check if value is truthy
+                    # If True/1/"true" — check it
+                    # If False/0/"false" — uncheck it
+                    should_check = str(value).lower() not in (
+                        "false", "0", "", "none", "unchecked"
+                    )
+                    current = page.is_checked(sel, timeout=1_000)
+                    if should_check and not current:
+                        page.check(sel, timeout=1_000)
+                    elif not should_check and current:
+                        page.uncheck(sel, timeout=1_000)
+                elif is_tel:
+                    # Tel fields with input masking need character-by-character
+                    # input to trigger mask event listeners
+                    try:
+                        page.fill(sel, "", timeout=1_000)  # clear first
+                        page.type(sel, str(value), timeout=1_000, delay=50)
+                        return True
+                    except Exception:
+                        try:
+                            # Fallback: try fill directly
+                            page.fill(sel, str(value), timeout=1_000)
+                            return True
+                        except Exception:
+                            continue
                 else:
-                    page.fill(sel, value, timeout=1_000)
+                    page.fill(sel, str(value), timeout=1_000)
                 return True
             except Exception:
                 continue

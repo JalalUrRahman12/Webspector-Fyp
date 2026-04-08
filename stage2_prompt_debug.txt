@@ -1,0 +1,30 @@
+--- FIRST 500 CHARS ---
+You are an expert QA automation engineer analyzing a webpage.
+
+ PAGE UNDERSTANDING 
+
+Page Type    : contact_form
+Confidence   : 0%
+User Goal    : The user's primary goal is to successfully submit an inquiry or message to the organization through this contact form.
+
+Business Critical : False
+User Journey Stage: unknown
+
+Critical Elements:
+- Full Name Input Field: Essential for identifying the user and personalizing the response.
+- Email Address Input Field: The primary channel for the organizatio
+
+...
+
+--- LAST 500 CHARS ---
+CRITICAL OUTPUT REQUIREMENTS:
+1. Your response must be a single, valid JSON object only.
+2. Do NOT include any text, explanation, or markdown before or 
+   after the JSON.
+3. Do NOT use trailing commas after the last item in any array 
+   or object.
+4. Do NOT truncate your response. If you cannot fit all tests,
+   reduce the number of tests per category rather than cutting 
+   off mid-JSON.
+5. Every string value must have properly escaped quotes.
+6. Your response must start with { and end with }
