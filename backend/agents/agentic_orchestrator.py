@@ -39,11 +39,29 @@ class AgenticOrchestrator:
         report = orchestrator.test_agentic("https://example.com")
     """
 
+    FILTER_DOMAINS = [
+        "google-analytics.com",
+        "googletagmanager.com", 
+        "facebook.net",
+        "facebook.com",
+        "flashb.id",
+        "bricks-co.com",
+        "fastcmp.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "clarity.ms",
+        "hotjar.com",
+        "intercom.io",
+        "zendesk.com",
+        "freshdesk.com",
+        "crisp.chat"
+    ]
+
     def __init__(self) -> None:
         self.vision_tool  = VisionTool()
         self.browser_tool = BrowserTool(headless=True, screenshots_dir="screenshots")
         self.llm          = LLMAgent()
-        self.executor     = TestExecutor()
+        self.executor     = TestExecutor(vision_tool=self.vision_tool)
         print("[AgenticOrchestrator] Initialized")
 
     # ------------------------------------------------------------------
@@ -413,6 +431,8 @@ class AgenticOrchestrator:
                     "label":       label,
                 })
 
+        fields = self._filter_main_form_fields(fields, obs.get("forms", []))
+
         total  = len(fields)
         print(f"[Agentic]  DOM info built: {total} fields across {len(obs.get('forms', []))} form(s)")
 
@@ -425,6 +445,50 @@ class AgenticOrchestrator:
             "form_count":       len(obs.get("forms", [])),
             "semantic_mapping": semantic_mapping,
         }
+
+    def _filter_main_form_fields(self, all_fields, forms):
+        """
+        Keep only fields that belong to the MAIN form.
+        Generic rule: if a page has multiple forms,
+        identify the largest/most prominent form
+        (usually the one with most interactive fields)
+        and only test that one.
+        
+        Exclude fields that are:
+        - Inside a search form (name contains 'search',
+          'query', 'q', 'keyword')
+        - Inside cookie consent forms
+        - Inside newsletter-only single-field forms
+          (unless the page IS a newsletter page)
+        - Hidden inputs (type='hidden')
+        """
+        
+        # If only one form exists, use all its fields
+        if len(forms) <= 1:
+            return all_fields
+        
+        # Multiple forms: find the main one
+        # Main form = form with most varied field types
+        # OR form that contains email + message/password
+        
+        main_form_fields = []
+        for field in all_fields:
+            field_name = (field.get("name") or "").lower()
+            field_type = (field.get("type") or "").lower()
+            
+            # Skip search fields
+            if field_name in ("search", "q", "query", "s", "keyword"):
+                continue
+            # Skip hidden
+            if field_type == "hidden":
+                continue
+            # Skip submit buttons  
+            if field_type in ("submit", "button", "image", "reset"):
+                continue
+                
+            main_form_fields.append(field)
+        
+        return main_form_fields
 
     def _analyze_field_purposes(self, fields: list) -> dict:
         """
@@ -1211,6 +1275,23 @@ CRITICAL OUTPUT REQUIREMENTS:
     # Stage 4  Analyze
     # ------------------------------------------------------------------
 
+    def _filter_tracking_noise(self, issues):
+        filtered = []
+        for issue in issues:
+            label = issue.get("field_label", "") or ""
+            description = issue.get("issue_description", "") or ""
+            combined = label + " " + description
+            
+            is_tracker = any(
+                domain in combined 
+                for domain in self.FILTER_DOMAINS
+            )
+            is_styled_log = "%c" in description
+            
+            if not is_tracker and not is_styled_log:
+                filtered.append(issue)
+        return filtered
+
     def _stage4_analyze(
         self,
         url: str,
@@ -1219,60 +1300,75 @@ CRITICAL OUTPUT REQUIREMENTS:
         test_results: dict,
     ) -> dict:
         """
-        Pass all test results to the LLM for analysis and bug classification.
-        Returns structured report dict.
+        Two-phase AI analysis to prevent prompt overflow.
+        Phase A: Analyze observation bugs (Stage 1).
+        Phase B: Analyze test execution bugs (Stage 3).
         """
-        prompt = self._build_analysis_prompt(
-            url, page_understanding, test_plan, test_results
-        )
+        # Pre-filter tracking noise from observations
+        semantic_issues = page_understanding.get("semantic_issues", [])
+        filtered_issues = self._filter_tracking_noise(semantic_issues)
+        page_understanding["semantic_issues"] = filtered_issues
 
+        # PHASE A — Stage 1 observation bugs
+        phase_a_bugs = self._analyze_observations(url, page_understanding)
+        
+        # PHASE B — Stage 3 test bugs  
+        phase_b_bugs = self._analyze_test_results(url, page_understanding, test_results)
+        
+        # COMBINE
+        all_bugs = phase_a_bugs + phase_b_bugs
+        
+        return self._build_final_report(all_bugs, page_understanding, test_plan, test_results)
+
+    def _analyze_observations(self, url: str, understanding: dict) -> list:
+        semantic_issues = understanding.get("semantic_issues", [])
+        if not semantic_issues:
+            return []
+
+        prompt = f"""You are a senior QA engineer analyzing observation results from Stage 1.
+TARGET URL: {url}
+User Goal: {understanding.get('user_goal', 'Unknown')}
+
+KNOWN ISSUES DETECTED:
+{json.dumps(semantic_issues, indent=2)}
+
+YOUR TASK:
+Produce a structured bug report for ONLY these observations.
+
+Return ONLY valid JSON, no markdown:
+{{
+  "bugs_found": [
+    {{
+      "bug_id": "obs1",
+      "title": "Short specific title",
+      "description": "Clear description of the bug",
+      "severity": "critical | major | minor",
+      "confidence": 0-100,
+      "test_that_found_it": "observation",
+      "evidence": "What was observed",
+      "affected_user_goal": "How this breaks the user goal",
+      "business_impact": "Business consequence",
+      "technical_details": {{
+        "affected_element_type": "form | button | input | link | image | log | network"
+      }},
+      "reproduction_steps": ["Step 1", "Step 2"],
+      "suggested_fix": "Specific fix recommendation"
+    }}
+  ]
+}}
+"""
         raw_json = self.llm.generate(
             prompt=prompt,
             model="gemini-2.5-flash",
             temperature=0.2,
             response_format="json",
         )
+        repaired = self._sanitize_js_expressions(raw_json)
+        repaired = self._repair_llm_json(repaired)
+        report = self._parse_json_safely(repaired, fallback={})
+        return report.get("bugs_found", [])
 
-        import os
-        with open("stage4_debug.txt", "w", encoding="utf-8") as f:
-            f.write(f"Response length: {len(raw_json)}\n")
-            f.write(f"First 500 chars:\n{raw_json[:500]}\n")
-            f.write(f"Last 500 chars:\n{raw_json[-500:]}\n")
-
-        repaired_json = self._sanitize_js_expressions(raw_json)
-        repaired_json = self._repair_llm_json(repaired_json)
-
-        report = self._parse_json_safely(repaired_json, fallback={})
-        
-        if "bugs_found" not in report:
-            print("[Stage4] WARNING: bugs_found missing from LLM response — report may be incomplete")
-            report["bugs_found"] = []
-            report["summary"] = {
-                "total_tests_run": 0,
-                "bugs_found": 0,
-                "note": "Stage 4 analysis incomplete"
-            }
-
-        # Inject test plan for traceability (limit size for DB storage)
-        report["test_plan"] = {
-            "visual_tests_count":      len(test_plan.get("visual_tests", [])),
-            "functional_tests_count":  len(test_plan.get("functional_tests", [])),
-            "interaction_tests_count": len(test_plan.get("interaction_tests", [])),
-            "edge_cases_count":        len(test_plan.get("edge_cases", [])),
-            "security_tests_count":    len(test_plan.get("security_tests", [])),
-            "full_plan":               test_plan,
-        }
-
-        return report
-
-    def _build_analysis_prompt(
-        self,
-        url: str,
-        understanding: dict,
-        plan: dict,
-        results: dict,
-    ) -> str:
-        # Summarize results to avoid hitting token limits
+    def _analyze_test_results(self, url: str, understanding: dict, results: dict) -> list:
         def summarize_results(result_list: list) -> list:
             summary = []
             for r in result_list:
@@ -1287,34 +1383,20 @@ CRITICAL OUTPUT REQUIREMENTS:
                 }
                 if "max_length_checks" in r:
                     max_checks = r["max_length_checks"]
-                    no_limit_fields = [
-                        c for c in max_checks if c.get("no_limit_enforced")
-                    ]
-                    has_limit_fields = [
-                        c for c in max_checks if c.get("has_maxlength")
-                    ]
-                    
+                    no_limit_fields = [c for c in max_checks if c.get("no_limit_enforced")]
+                    has_limit_fields = [c for c in max_checks if c.get("has_maxlength")]
                     if no_limit_fields or has_limit_fields:
                         entry["observations"].append(
                             f"MAX_LENGTH_ISSUE: {len(no_limit_fields)} fields "
-                            f"have NO limit (accept 1000+ chars). "
-                            f"{len(has_limit_fields)} fields have maxlength."
+                            f"have NO limit. {len(has_limit_fields)} fields have maxlength."
                         )
-                
                 if r.get("test_id") == "dup_submit":
                     dup_prevented = r.get("duplicate_prevented")
                     mechanism = r.get("prevention_mechanism", "unknown")
                     if dup_prevented is False:
-                        entry["observations"].append(
-                            f"DUPLICATE_SUBMIT_ISSUE: Form does NOT "
-                            f"prevent duplicate submissions. "
-                            f"Multiple POST requests fired on rapid double-click."
-                        )
+                        entry["observations"].append("DUPLICATE_SUBMIT_ISSUE: Form does NOT prevent duplicate submissions.")
                     elif dup_prevented is True:
-                        entry["observations"].append(
-                            f"DUPLICATE_SUBMIT_OK: Form correctly prevents "
-                            f"duplicate submissions via {mechanism}."
-                        )
+                        entry["observations"].append(f"DUPLICATE_SUBMIT_OK: Form correctly prevents via {mechanism}.")
 
                 if "post_submission" in r:
                     ps = r["post_submission"]
@@ -1322,31 +1404,21 @@ CRITICAL OUTPUT REQUIREMENTS:
                     sig = ps.get("success_signal", {})
                     if sig.get("type") == "technical_only":
                         post_data.append("POST_SUB: no visible confirmation (UX bug)")
-                    
-                    payload_issues = ps.get("payload_issues", [])
-                    if payload_issues:
-                        fields = [p.get('field') for p in payload_issues]
-                        post_data.append(f"PAYLOAD_MISSING: {fields}")
-                        
-                    console_errors = ps.get("console_errors", [])
-                    if console_errors:
-                        post_data.append(f"CONSOLE_ERRORS: {len(console_errors)} errors")
-                        
+                    if ps.get("payload_issues"):
+                        post_data.append(f"PAYLOAD_MISSING: {[p.get('field') for p in ps.get('payload_issues')]}")
+                    if ps.get("console_errors"):
+                        post_data.append(f"CONSOLE_ERRORS: {len(ps.get('console_errors'))} errors")
                     if post_data:
                         entry["post_submission"] = post_data
-                
                 summary.append(entry)
             return summary
 
         accessibility_results = results.get("accessibility_results", [])
         accessibility_summary = []
         if accessibility_results:
-            passed = [r for r in accessibility_results if r.get("status") == "pass"]
             failed = [r for r in accessibility_results if r.get("status") == "fail"]
             for r in failed:
                 accessibility_summary.append(f"[FAIL] {r.get('test_name', '')}: {r.get('failure_reason', '')[:150]}")
-            for r in passed:
-                accessibility_summary.append(f"[PASS] {r.get('test_name', '')}")
 
         results_summary = {
             "visual_results":      summarize_results(results.get("visual_results", [])),
@@ -1357,151 +1429,37 @@ CRITICAL OUTPUT REQUIREMENTS:
             "accessibility_results": accessibility_summary,
         }
 
-        total_tests = 0
-        failed_tests = 0
-        for k, v in results.items():
-            if isinstance(v, list) and k.endswith("_results"):
-                total_tests += len(v)
-                failed_tests += sum(1 for r in v if isinstance(r, dict) and r.get("status") in ("fail", "error", "error"))
+        total_tests = sum(len(v) for k, v in results.items() if isinstance(v, list) and k.endswith("_results"))
+        failed_tests = sum(1 for v in results.values() if isinstance(v, list) for r in v if isinstance(r, dict) and r.get("status") in ("fail", "error"))
 
         summary_text = json.dumps(results_summary, indent=2, default=str)
-        
-        # Dynamic limit: fewer chars allowed for complex forms
-        field_count = len(
-            understanding.get("dom_structure", {})
-            .get("fields", [])
-        )
-        
-        # More fields = less text per test to stay within LLM limits
-        if field_count > 10:
-            MAX_PROMPT_CHARS = 8_000
-        elif field_count > 6:
-            MAX_PROMPT_CHARS = 10_000
-        else:
-            MAX_PROMPT_CHARS = 12_000
-        
-        print(f"[Stage4] Fields: {field_count}, "
-              f"Prompt limit: {MAX_PROMPT_CHARS} chars")
-        
-        if len(summary_text) > MAX_PROMPT_CHARS:
-            print(f"[Stage4] Truncating prompt: "
-                  f"{len(summary_text)} → {MAX_PROMPT_CHARS} chars")
-            summary_text = summary_text[:MAX_PROMPT_CHARS]
-            summary_text += (
-                "\n\n[NOTE: Test details truncated. "
-                "Focus on issues explicitly marked as FAIL or ISSUE.]"
-            )
+        if len(summary_text) > 10000:
+            summary_text = summary_text[:10000] + "\n\n[NOTE: Truncated. Focus on FAIL or ISSUE.]"
 
-        # Phase 4.5: semantic context block for root-cause analysis
-        semantic_issues = understanding.get("semantic_issues", [])
-        semantic_context = ""
-        if semantic_issues:
-            issues_json = json.dumps(semantic_issues, indent=2)
-            semantic_context = (
-                "\n  KNOWN SEMANTIC ISSUES (from Stage 1 DOM analysis):\n"
-                "" + "-" * 68 + "\n"
-                + issues_json + "\n"
-                + "When connecting test failures to these issues, cite the ROOT CAUSE:\n"
-                + "   \"Email field uses type='text'  browser skips format validation.\"\n"
-                + "   \"Fix: change <input type='text'> to <input type='email'>.\"\n"
-                + "" + "-" * 68 + "\n"
-            )
-
-        return f"""You are a senior QA engineer reviewing comprehensive automated test results.
-{semantic_context}
- TARGET 
-URL        : {url}
-Page Type  : {understanding.get('page_pattern', 'unknown')}
-User Goal  : {understanding.get('user_goal', 'Unknown')}
-
+        prompt = f"""You are a senior QA engineer analyzing automated test results.
+TARGET URL: {url}
+User Goal: {understanding.get('user_goal', 'Unknown')}
 
 TEST EXECUTION SUMMARY:
-Total tests run : {total_tests}
-Tests failed    : {failed_tests}
-Stage 2 Used Fallback Plan: {results.get('stage2_used_fallback', False)}
+Total tests run: {total_tests}
+Tests failed: {failed_tests}
 
 DETAILED RESULTS:
 {summary_text}
 
-
-
 YOUR TASK:
-Analyze the results and produce a structured bug report.
+Produce a structured bug report ONLY for the test execution failures.
 
 Rules:
 - Only report bugs with confidence >= 70
-- Focus on issues that break or degrade the user goal
-- Be specific: cite the test_id, what failed, and why it matters
-- 'error' status means automation failed (not necessarily a bug): analyze context
-- 'fail' status means expected behavior was not met: this IS likely a bug
-- 'pass' tests with suspicious observations may still have bugs
-- If a semantic issue aligns with a failure, include root_cause with HTML fix
-- [SUCCESS FEEDBACK RULE]:
-  Check post_submission.success_signal for every valid 
-  form submission test result.
-  
-  - If has_visible_confirmation is True -> no UX bug, form
-    correctly confirms submission to the user.
-  
-  - If type is "technical_only" (redirect or fields cleared
-    but has_visible_confirmation is False) -> RAISE a Medium
-    severity UX bug titled "No visible success feedback after
-    form submission". Business impact: users may resubmit the
-    form multiple times thinking it failed, leading to duplicate
-    submissions and poor user experience.
-  
-  - If type is "none_detected" -> RAISE a High severity bug
-    as the form may have silently failed.
-  
-  This rule applies to any website — visible confirmation is
-  a universal UX requirement for form submissions.
-- If payload_issues is non-empty, raise a Medium severity bug for each affected field.
-- If console_errors is non-empty after submission, investigate and raise as appropriate severity.
-- For security test results, check result['post_submission']['console_logs'] for any evidence of unescaped payload appearing in console output. If found, this indicates the application is logging user input without sanitization — flag as HIGH severity XSS risk even if no alert() fired, because console data rendered in admin panels will execute.
-- If stage2_used_fallback is True, note in the executive summary that test coverage may be reduced due to LLM response parsing issues, and recommend re-running the test.
-
-MAX CHARACTER LIMIT RULE:
-Check edge_case test results for max_length_checks data.
-If any field has no_limit_enforced: true, raise a Low/Medium
-severity bug: "No maximum character limit enforced on [field]
-input field". Business impact: database truncation risks,
-potential backend errors, poor data quality.
-
-DUPLICATE SUBMIT RULE:
-Check interaction test results for test_id "dup_submit".
-If duplicate_prevented is false, raise a Medium severity bug:
-"Form does not prevent duplicate submissions". Business impact:
-duplicate data in backend, increased server load, poor UX.
-If duplicate_prevented is true, no bug needed.
-
-ACCESSIBILITY RULE:
-Check accessibility_results for each check category:
-
-- a1 (Keyboard navigation): If FAIL, raise Medium severity bug:
-  "Keyboard navigation not fully supported". Impact: users who
-  cannot use a mouse are blocked from using the site.
-
-- a2 (Focus indicators): If FAIL, raise Medium severity bug:
-  "Focus indicators missing on interactive elements". Impact:
-  keyboard users cannot see which element is currently focused.
-
-- a3 (Form labels): If FAIL, raise Major severity bug:
-  "Form inputs missing accessible labels". Impact: screen reader
-  users cannot identify what each input field is for.
-
-- a4 (ARIA required): If FAIL, raise Low severity bug:
-  "Required fields not marked with aria-required". Impact:
-  screen readers may not announce mandatory fields correctly.
-
-- a5 (Button names): If FAIL, raise Major severity bug:
-  "Buttons missing accessible names". Impact: screen reader
-  users cannot determine the purpose of buttons.
-
-Only raise bugs for FAIL status. PASS results need no action.
-These checks apply universally to any website.
+- 'fail' status means expected behavior was not met (likely a bug)
+- [SUCCESS FEEDBACK RULE]: If 'technical_only', RAISE Medium severity UX bug "No visible success feedback"
+- If payload_issues is non-empty, raise Medium severity bug.
+- If 'dup_submit' duplicate_prevented is false, raise Medium severity bug.
+- Check 'max_length_checks': if no limit enforced, raise Low/Medium bug.
+- Accessibility: raise bugs for FAIL statuses (e.g. Keyboard navigation, Focus indicators, Labels).
 
 Return ONLY valid JSON, no markdown:
-
 {{
   "bugs_found": [
     {{
@@ -1515,60 +1473,72 @@ Return ONLY valid JSON, no markdown:
       "affected_user_goal": "How this breaks the user goal",
       "business_impact": "Business consequence",
       "technical_details": {{
-        "css_selector_guess": "optional",
-        "affected_element_type": "form | button | input | link | etc",
-        "viewport_specific": false
+        "affected_element_type": "form | button | input | link | etc"
       }},
       "reproduction_steps": ["Step 1", "Step 2"],
-      "suggested_fix": "Specific fix recommendation",
-      "estimated_fix_time": "5min | 30min | 2hr | 1day",
-      "accessibility_impact": "WCAG issue if any, or empty string"
+      "suggested_fix": "Specific fix recommendation"
     }}
-  ],
-
-  "summary": {{
-    "total_tests_run": {total_tests},
-    "accessibility_tests": {len(results.get("accessibility_results", []))},
-    "tests_passed": 0,
-    "tests_failed": {failed_tests},
-    "bugs_found": 0,
-    "critical_bugs": 0,
-    "major_bugs": 0,
-    "minor_bugs": 0,
-    "avg_confidence": 0
-  }},
-
-  "issue_analysis": {{
-    "by_severity": {{"critical": 0, "major": 0, "minor": 0}},
-    "by_category": {{"visual": 0, "functional": 0, "interaction": 0, "security": 0}},
-    "most_critical_issue": "description or empty",
-    "blocked_user_goals": []
-  }},
-
-  "recommendations": [
-    "Priority recommendation 1",
-    "Priority recommendation 2"
-  ],
-
-  "executive_summary": {{
-    "overall_quality_score": 0-100,
-    "recommended_action": "e.g. BLOCK RELEASE / REVIEW RECOMMENDED / READY TO SHIP",
-    "critical_issues_blocking_release": 0,
-    "testing_coverage": "description of what was tested"
-  }}
+  ]
 }}
+"""
+        raw_json = self.llm.generate(
+            prompt=prompt,
+            model="gemini-2.5-flash",
+            temperature=0.2,
+            response_format="json",
+        )
+        repaired = self._sanitize_js_expressions(raw_json)
+        repaired = self._repair_llm_json(repaired)
+        report = self._parse_json_safely(repaired, fallback={})
+        return report.get("bugs_found", [])
 
-SEVERITY GUIDELINES:
-- critical  : Blocks user goal, security issue, data loss risk
-- major     : Degrades experience significantly, WCAG failure
-- minor     : Cosmetic, slight UX issue
+    def _build_final_report(self, bugs: list, page_understanding: dict, test_plan: dict, results: dict) -> dict:
+        total_tests = sum(len(v) for k, v in results.items() if isinstance(v, list) and k.endswith("_results"))
+        failed_tests = sum(1 for v in results.values() if isinstance(v, list) for r in v if isinstance(r, dict) and r.get("status") in ("fail", "error"))
 
-CONFIDENCE:
-- 90-100: Certain  clear 'fail' status with meaningful failure_reason
-- 75-89 : High     'fail' status or suspicious observations
-- 70-74 : Medium   indirect evidence
-- <70   : Skip
-""".strip()
+        # Deduplicate bugs by checking similar titles (lowercase exact initially, or just skip full match)
+        unique_bugs = []
+        seen_titles = set()
+        for bug in bugs:
+            t = (bug.get("title") or "Unknown Bug").strip().lower()
+            if t not in seen_titles:
+                seen_titles.add(t)
+                unique_bugs.append(bug)
+
+        # Renumber all bugs sequentially
+        for i, bug in enumerate(unique_bugs, 1):
+            bug["bug_id"] = f"b{i}"
+
+        crit_count = sum(1 for b in unique_bugs if b.get("severity") == "critical")
+        maj_count  = sum(1 for b in unique_bugs if b.get("severity") == "major")
+        min_count  = sum(1 for b in unique_bugs if b.get("severity") == "minor")
+
+        report = {
+            "bugs_found": unique_bugs,
+            "summary": {
+                "total_tests_run": total_tests,
+                "accessibility_tests": len(results.get("accessibility_results", [])),
+                "tests_failed": failed_tests,
+                "bugs_found": len(unique_bugs),
+                "critical_bugs": crit_count,
+                "major_bugs": maj_count,
+                "minor_bugs": min_count
+            },
+            "issue_analysis": {
+                "by_severity": {"critical": crit_count, "major": maj_count, "minor": min_count},
+                "most_critical_issue": unique_bugs[0].get("title", "") if unique_bugs else ""
+            },
+            "recommendations": [b.get("suggested_fix") for b in unique_bugs[:5] if b.get("suggested_fix")],
+            "test_plan": {
+                "visual_tests_count":      len(test_plan.get("visual_tests", [])),
+                "functional_tests_count":  len(test_plan.get("functional_tests", [])),
+                "interaction_tests_count": len(test_plan.get("interaction_tests", [])),
+                "edge_cases_count":        len(test_plan.get("edge_cases", [])),
+                "security_tests_count":    len(test_plan.get("security_tests", [])),
+                "full_plan":               test_plan,
+            }
+        }
+        return report
 
     # ------------------------------------------------------------------
     # JSON Parsing Helpers

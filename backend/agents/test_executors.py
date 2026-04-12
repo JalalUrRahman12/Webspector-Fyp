@@ -37,8 +37,9 @@ class TestExecutor:
     Status values: 'pass' | 'fail' | 'error' | 'skipped'
     """
 
-    def __init__(self) -> None:
+    def __init__(self, vision_tool=None) -> None:
         self._semantic_mapping: dict = {}
+        self.vision_tool = vision_tool
         os.makedirs(_SCREENSHOTS_DIR, exist_ok=True)
         print("[TestExecutor] Initialized")
 
@@ -1364,39 +1365,65 @@ class TestExecutor:
                 )
 
             # Check validation
-            val_selectors = [
-                ".error", ".invalid", ".validation-error",
-                ".form-error", ".field-error",
-                "[aria-invalid='true']",
-                ":invalid",
-                "[class*='error']", "[class*='invalid']",
-            ]
-            validation_texts = self._collect_visible_text(page, val_selectors)
-
             expected = test.get("expected_behavior", "").lower()
             expects_validation = any(
                 kw in expected
                 for kw in ("validation", "error", "required", "message")
             )
 
+            validation_signals = page.evaluate("""
+                () => {
+                    // Signal 1: Any element with error-like text
+                    const allText = document.body.innerText.toLowerCase();
+                    const hasErrorText = (
+                        allText.includes('required') ||
+                        allText.includes('invalid') ||
+                        allText.includes('error') ||
+                        allText.includes('please') ||
+                        allText.includes('must') ||
+                        allText.includes('cannot be empty')
+                    );
+                    
+                    // Signal 2: Any red/error colored elements
+                    const errorElements = document.querySelectorAll(
+                        '[class*="error"], [class*="invalid"], '
+                        + '[class*="alert"], [class*="danger"], '
+                        + '[role="alert"], .text-danger, .text-red'
+                    );
+                    
+                    // Signal 3: HTML5 validation message
+                    const invalidInputs = Array.from(
+                        document.querySelectorAll('input, textarea, select')
+                    ).filter(el => !el.validity.valid);
+                    
+                    return {
+                        has_error_text: hasErrorText,
+                        error_element_count: errorElements.length,
+                        invalid_input_count: invalidInputs.length,
+                        validation_detected: (
+                            hasErrorText || 
+                            errorElements.length > 0 || 
+                            invalidInputs.length > 0
+                        )
+                    };
+                }
+            """)
+
             if expects_validation:
-                if validation_texts:
-                    result["status"] = "pass"
+                if validation_signals["validation_detected"]:
+                    result["status"] = "pass"  
                     result["observations"].append(
-                        f"Validation triggered: {validation_texts[:3]}"
+                        f"Validation working: error_text={validation_signals['has_error_text']}, "
+                        f"error_elements={validation_signals['error_element_count']}, "
+                        f"invalid_inputs={validation_signals['invalid_input_count']}"
                     )
                 else:
                     result["status"] = "fail"
-                    result["failure_reason"] = (
-                        "Empty submission accepted — no validation messages shown"
-                    )
-                    result["observations"].append(
-                        "No validation errors appeared after empty form submission"
-                    )
+                    result["failure_reason"] = "No validation detected on empty submission"
             else:
                 result["status"] = "pass"
                 result["observations"].append(
-                    f"Empty submission completed. Validation found: {bool(validation_texts)}"
+                    f"Empty submission completed. Validation signals: {validation_signals['validation_detected']}"
                 )
 
         except Exception as exc:
@@ -1528,23 +1555,23 @@ class TestExecutor:
                     )
             else:
                 # No errors shown — was the form actually submitted?
-                success_els = page.query_selector_all(
-                    ".success, .thank-you, [class*='success']"
-                )
-                if success_els:
-                    result["status"] = "fail"
-                    result["failure_reason"] = (
-                        f"Invalid data was ACCEPTED without validation for {invalid_fields}"
+                    success_els = page.query_selector_all(
+                        ".success, .thank-you, [class*='success']"
                     )
-                    result["observations"].append(
-                        f"✗ CRITICAL: form accepted invalid {invalid_fields}"
-                    )
-                else:
-                    result["status"] = "fail"
-                    result["failure_reason"] = (
-                        f"No validation shown after submitting invalid {invalid_fields}. "
-                        "Check whether error display is deferred or non-standard."
-                    )
+                    if success_els:
+                        result["status"] = "fail"
+                        result["failure_reason"] = (
+                            f"Invalid data was ACCEPTED without validation for {invalid_fields}"
+                        )
+                        result["observations"].append(
+                            f"✗ CRITICAL: form accepted invalid {invalid_fields}"
+                        )
+                    else:
+                        result["status"] = "fail"
+                        result["failure_reason"] = (
+                            f"No validation shown after submitting invalid {invalid_fields}. "
+                            "Check whether error display is deferred or non-standard."
+                        )
 
         except Exception as exc:
             result["status"] = "error"
@@ -1960,36 +1987,40 @@ class TestExecutor:
 
         try:
             # ── 3. Verify payload completeness ───────────────────────────
-            # If we know what fields were filled, check if they were 
-            # all part of an outgoing network request or logged object.
-            
-            if pre_fill_data:
-                haystack = ""
-                if observation.get("network_requests"):
-                    haystack += " ".join(str(r.get("post_data", "")) for r in observation["network_requests"])
-                if observation.get("console_logs"):
-                    haystack += " ".join(str(c.get("text", "")) for c in observation["console_logs"])
-
-                if haystack.strip():
-                    for field_name, field_value in pre_fill_data.items():
-                        if field_value:
-                            val_str = str(field_value)
-                            if len(val_str) > 4:
-                                if val_str not in haystack:
-                                    observation["payload_issues"].append({
-                                        "field": field_name,
-                                        "issue": f"Field '{field_name}' was filled with '{val_str}' but this value was NOT found in the submission payload. Possible data mapping bug.",
-                                        "severity": "medium",
-                                    })
-                            else:
-                                # For short values like 'on', 'yes', '1', avoid substring false positives 
-                                # by checking if the field's name appears in the payload.
-                                if field_name and field_name.lower() not in haystack.lower():
-                                    observation["payload_issues"].append({
-                                        "field": field_name,
-                                        "issue": f"Field '{field_name}' (checkbox/short value) was missing from the submission payload entirely. Possible silent drop.",
-                                        "severity": "medium",
-                                    })
+            # Replaced with realistic payload detection that relies on console evidence
+            if pre_fill_data and observation.get("network_requests"):
+                console_logs = observation.get("console_logs", [])
+                
+                # Check if we have actual POST requests
+                if not observation.get("network_requests"):
+                    pass # No POST = can't determine
+                else:
+                    # Look for evidence in console logs instead
+                    # (more reliable than intercepted body parsing)
+                    
+                    # First check if console logs have ANY form data at all
+                    has_form_data_in_console = False
+                    for v in pre_fill_data.values():
+                        if v and any(str(v) in str(log) for log in console_logs):
+                            has_form_data_in_console = True
+                            break
+                            
+                    if has_form_data_in_console:
+                        for field_name, field_value in pre_fill_data.items():
+                            if not field_value:
+                                continue
+                                
+                            found_in_console = any(
+                                str(field_value) in str(log) 
+                                for log in console_logs
+                            )
+                            
+                            if not found_in_console:
+                                observation["payload_issues"].append({
+                                    "field": field_name,
+                                    "issue": f"Field '{field_name}' absent from console logs despite other form data being logged. Form format check skipped for safety.",
+                                    "severity": "medium",
+                                })
 
         except Exception as exc:
             observation["payload_check_error"] = str(exc)
@@ -2064,6 +2095,47 @@ class TestExecutor:
             return "2000-01-01"
         return "Valid Test Data"
 
+    def _fill_field_smart(self, page, selector, value, field_type="text"):
+        """
+        Smart field fill that triggers JavaScript events.
+        Works generically on any website framework.
+        """
+        try:
+            # Click to focus the field first
+            page.click(selector, timeout=3000)
+            page.wait_for_timeout(100)
+            
+            # Clear existing content
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Delete")
+            page.wait_for_timeout(50)
+            
+            # Type character by character — triggers all events
+            # This works for React, Vue, Angular, plain HTML
+            page.type(selector, str(value), delay=30)
+            
+            # Dispatch events explicitly for stubborn frameworks
+            page.evaluate(f"""
+                (sel) => {{
+                    const el = document.querySelector(sel);
+                    if (!el) return;
+                    el.dispatchEvent(new Event('input', 
+                        {{bubbles: true, composed: true}}));
+                    el.dispatchEvent(new Event('change', 
+                        {{bubbles: true, composed: true}}));
+                    el.dispatchEvent(new Event('blur', 
+                        {{bubbles: true, composed: true}}));
+                }}
+            """, selector)
+            
+            return True
+            
+        except Exception as exc:
+            print(f"[FillSmart] Failed on {selector}: {exc}")
+            return False
+
+
+
     def _fill_field_exact(self, page: Page, field_info: dict, value: str) -> bool:
         """
         Fill a form field using ONLY exact name/id selectors.
@@ -2119,22 +2191,13 @@ class TestExecutor:
                     elif not should_check and current:
                         page.uncheck(sel, timeout=1_000)
                 elif is_tel:
-                    # Tel fields with input masking need character-by-character
-                    # input to trigger mask event listeners
-                    try:
-                        page.fill(sel, "", timeout=1_000)  # clear first
-                        page.type(sel, str(value), timeout=1_000, delay=50)
-                        return True
-                    except Exception:
-                        try:
-                            # Fallback: try fill directly
-                            page.fill(sel, str(value), timeout=1_000)
-                            return True
-                        except Exception:
-                            continue
+                    success = self._fill_field_smart(page, sel, str(value), field_type="tel")
+                    if success: return True
+                    else: continue
                 else:
-                    page.fill(sel, str(value), timeout=1_000)
-                return True
+                    success = self._fill_field_smart(page, sel, str(value), field_type="text")
+                    if success: return True
+                    else: continue
             except Exception:
                 continue
 

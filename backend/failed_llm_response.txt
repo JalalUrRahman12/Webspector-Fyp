@@ -2,98 +2,90 @@
   "visual_tests": [
     {
       "test_id": "v1",
-      "test_name": "Form layout and responsiveness",
-      "test_description": "Verify the contact form fields, labels, and submit button are correctly aligned and displayed across various screen sizes without overlap or truncation.",
-      "why_important": "Ensures a consistent and usable experience for all users, regardless of device.",
+      "test_name": "Verify broken image and missing alt text",
+      "test_description": "Check that the 'office-photo.jpg' image fails to load and the other image is missing its alt attribute, as per semantic issues [9] and [10].",
+      "why_important": "Ensures all visual assets load correctly and accessibility standards are met for screen readers.",
       "priority": "high"
     },
     {
       "test_id": "v2",
-      "test_name": "Placeholder and label visibility",
-      "test_description": "Confirm that all input field labels and placeholder texts (e.g., 'John Doe', 'john@example.com', 'Tell us more...') are visible, correctly positioned, and match the specified examples.",
-      "why_important": "Guides users on expected input format and purpose of each field.",
-      "priority": "medium"
+      "test_name": "Check contact form and direct info visibility",
+      "test_description": "Ensure the contact form, 'Send Message' button, email link, and phone link are clearly visible, well-aligned, and above the fold.",
+      "why_important": "Critical for the user to easily find and access the primary contact methods.",
+      "priority": "high"
     }
   ],
   "functional_tests": [
     {
       "test_id": "f1",
       "test_type": "invalid_input",
-      "test_name": "Confirm email field accepts invalid email formats (BUG CONFIRMATION)",
+      "test_name": "Confirm email field accepts invalid format due to type='text'",
       "target_element": "email",
       "test_data": {
         "email": "not-an-email"
       },
-      "expected_behavior": "The form should accept 'not-an-email' as valid input and allow submission, confirming the type='text' bug.",
-      "validation_checks": ["no email format error displayed", "form submission allowed"],
-      "why_critical": "Directly confirms the semantic bug where 'email' field uses type='text' instead of type='email', bypassing browser validation."
+      "expected_behavior": "The form should submit successfully or show no client-side validation error for the email field, confirming the type='text' bug (semantic issue [1]).",
+      "why_critical": "Confirms the lack of browser-enforced email format validation, potentially leading to invalid contact information."
     },
     {
       "test_id": "f2",
+      "test_type": "invalid_input",
+      "test_name": "Confirm phone field accepts non-numeric input due to type='text'",
+      "target_element": "phone",
+      "test_data": {
+        "phone": "abc-123-xyz"
+      },
+      "expected_behavior": "The form should submit successfully or show no client-side validation error for the phone field, confirming the type='text' bug (semantic issue [2]).",
+      "why_critical": "Confirms the lack of browser-enforced phone number validation and mobile keyboard optimization, hindering user experience and data quality."
+    },
+    {
+      "test_id": "f3",
       "test_type": "empty_submission",
       "test_name": "Submit form with all optional fields empty",
       "target_element": "form",
       "test_data": {},
-      "expected_behavior": "The form should submit successfully without any validation errors, as all fields are marked optional.",
-      "validation_checks": ["no validation errors", "submission success message/redirection"],
-      "why_critical": "Verifies that the form correctly handles submissions when no optional data is provided, aligning with field definitions."
-    },
-    {
-      "test_id": "f3",
-      "test_type": "valid_input",
-      "test_name": "Submit form with all fields populated with valid data",
-      "target_element": "form",
-      "test_data": {
-        "fullName": "Test User",
-        "email": "test@example.com",
-        "phone": "+1 (123) 456-7890",
-        "subject": "General Inquiry",
-        "message": "This is a test message for a general inquiry.",
-        "newsletter": true
-      },
-      "expected_behavior": "Form should submit successfully, displaying a success message or redirecting to a confirmation page.",
-      "validation_checks": ["submission success message visible", "no error messages"],
-      "why_critical": "Ensures the core functionality of submitting a complete and valid inquiry works as expected."
+      "expected_behavior": "The form should submit successfully and display a success message, as all fields are explicitly marked 'optional'.",
+      "why_critical": "Verifies that the 'optional' attribute for all form fields is correctly implemented, allowing users to submit minimal information."
     }
   ],
   "interaction_tests": [
     {
       "test_id": "i1",
       "interaction_type": "click",
-      "test_name": "Click Submit button",
-      "target": "button[type='submit']",
-      "action_description": "Click the submit button after filling in some valid data.",
-      "verify_result": "Form should attempt submission, showing success or validation messages.",
-      "why_test": "Tests the primary call to action and form submission trigger."
+      "test_name": "Click 'Send Message' button after filling required data",
+      "target": "button[type=submit]",
+      "action_description": "Fill 'full_name' and 'message' fields with valid data, then click the 'Send Message' button.",
+      "verify_result": "Form attempts submission, ideally showing a success message or redirecting to a confirmation page.",
+      "why_test": "Tests the primary user action for initiating contact via the form."
     },
     {
       "test_id": "i2",
-      "interaction_type": "select_and_check",
-      "test_name": "Interact with Subject dropdown and Newsletter checkbox",
-      "target": "subject, newsletter",
-      "action_description": "Select each option in the 'subject' dropdown and toggle the 'newsletter' checkbox.",
-      "verify_result": "Dropdown selection should update, checkbox state should change, and values should be correctly sent on submission.",
-      "why_test": "Ensures all interactive elements function correctly and capture user preferences."
+      "interaction_type": "click",
+      "test_name": "Click direct email link",
+      "target": "a[href^='mailto:hello@technova.io']",
+      "action_description": "Click the 'hello@technova.io' email link.",
+      "verify_result": "The default email client should open with the 'hello@technova.io' address pre-filled.",
+      "why_test": "Tests an alternative, direct method for users to contact the company."
     }
   ],
   "edge_cases": [
     {
       "test_id": "e1",
       "test_name": "Submit very long message in textarea",
-      "scenario_description": "Enter a message exceeding typical character limits (e.g., 5000 characters) into the 'message' textarea.",
+      "scenario_description": "Enter a 2000-character string into the 'message' textarea field.",
       "test_data": {
-        "message": "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. \".repeat(100)\n      },\n      \"expected_behavior": "The system should handle the long input gracefully, either by truncating, displaying an error, or successfully storing it without breaking the UI or backend.",
-      "severity_if_fails": "medium"
+        "message": "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. \".repeat(20)\n      },\n      \"expected_behavior": "The textarea should handle the overflow gracefully (e.g., with a scrollbar), and form submission should succeed without errors or data truncation issues.",
+      "severity_if_fails": "minor"
     },
     {
       "test_id": "e2",
       "test_name": "Submit special characters in Full Name field",
-      "scenario_description": "Enter a string with various special characters (e.g., !@#$%^&*()_+{}[]|\\:;\"'<>,.?/~`) into the 'fullName' field.",
+      "scenario_description": "Enter a string containing various special characters into the 'full_name' field.",
       "test_data": {
-        "fullName": "Jöhn Døe !@#$%^&*()_+"
+        "full_name": "!@#$%^&*()_+{}[]|\\;:'\"<>,./?`~"
       },
-      "expected_behavior": "The form should accept and display these characters correctly without causing errors or encoding issues on submission or display.",
-      "severity_if_fails": "medium"
+      "expected_behavior": "The input should be accepted and displayed correctly, without causing validation errors, display issues, or backend processing problems.",
+      "severity_if_fails": "minor"
     }
   ],
   "security_tests": [
@@ -101,19 +93,19 @@
       "test_id": "s1",
       "test_name": "XSS injection in Full Name field",
       "injection_type": "xss",
-      "test_payload": "<script>alert('XSS-fullName')</script>",
-      "target_field": "fullName",
-      "expected_behavior": "The script should be escaped or sanitized, not executed. The alert box should not appear.",
+      "test_payload": "<script>alert('XSS')</script>",
+      "target_field": "full_name",
+      "expected_behavior": "The script should be escaped or encoded by the server, preventing its execution in the browser upon form submission or display.",
       "severity_if_vulnerable": "critical"
     },
     {
       "test_id": "s2",
-      "test_name": "XSS injection in Message textarea",
-      "injection_type": "xss",
-      "test_payload": "<img src=x onerror=alert('XSS-message')>",
-      "target_field": "message",
-      "expected_behavior": "The script/HTML should be escaped or sanitized, not executed. The alert box should not appear.",
-      "severity_if_vulnerable": "critical"
+      "test_name": "Rate limit form submissions",
+      "injection_type": "custom",
+      "test_payload": "Repeatedly submit the contact form within a short timeframe (e.g., 10 times in 5 seconds).",
+      "target_field": "form",
+      "expected_behavior": "Server-side rate limiting should activate, preventing excessive submissions and returning an error (e.g., 429 Too Many Requests) after a certain threshold.",
+      "severity_if_vulnerable": "high"
     }
   ]
 }

@@ -3,16 +3,15 @@ You are an expert QA automation engineer analyzing a webpage.
 
  PAGE UNDERSTANDING 
 
-Page Type    : contact_form
+Page Type    : hybrid:contact_form_and_company_info
 Confidence   : 0%
-User Goal    : To successfully send an inquiry or message to the website owner/organization.
+User Goal    : The user's primary goal is to initiate contact with TechNova either by filling out the provided form or by using the direct contact information.
 
 Business Critical : False
 User Journey Stage: unknown
 
 Critical Elements:
-- Full Name input field: Essential for identifying the user and personalizing any follow-up communication.
-- Email Address input field: Crucial for the website owner to be able to respond to the user's
+- Contact Form Fields (Full Name, Email Address, Phone Number, Subject, Company Name, Message): These fields c
 
 ...
 
