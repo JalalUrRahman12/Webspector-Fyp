@@ -1192,6 +1192,11 @@ class TestExecutor:
                 f"document.querySelector(`{submit_selector}`)?.disabled || false"
             )
             
+            initial_url = page.url
+            btn_initial_text = page.evaluate(
+                f"document.querySelector(`{submit_selector}`)?.textContent || document.querySelector(`{submit_selector}`)?.value || ''"
+            )
+            
             # Rapid double click
             try:
                 page.click(submit_selector, timeout=3000)
@@ -1204,50 +1209,41 @@ class TestExecutor:
             
             # Check 1: Is submit button now in any non-interactive state?
             button_state = page.evaluate("""
-                () => {
-                    const selectors = [
-                        'button[type="submit"]',
-                        'input[type="submit"]',
-                        '[role="button"]'
+                ([btnSel, oldText]) => {
+                    const btn = document.querySelector(btnSel);
+                    if (!btn) return 'not-found';
+                    
+                    // Check disabled attribute
+                    if (btn.disabled) return 'disabled';
+                    
+                    // Check aria-disabled
+                    if (btn.getAttribute('aria-disabled') === 'true')
+                        return 'aria-disabled';
+                    
+                    // Check any loading/submitting related class
+                    const cls = (btn.className || '').toLowerCase();
+                    const loadingPatterns = [
+                        'load', 'submit', 'sending', 'pending',
+                        'processing', 'waiting', 'spinner'
                     ];
-                    for (const sel of selectors) {
-                        const btn = document.querySelector(sel);
-                        if (!btn) continue;
-                        
-                        // Check disabled attribute
-                        if (btn.disabled) return 'disabled';
-                        
-                        // Check aria-disabled
-                        if (btn.getAttribute('aria-disabled') === 'true')
-                            return 'aria-disabled';
-                        
-                        // Check any loading/submitting related class
-                        const cls = (btn.className || '').toLowerCase();
-                        const loadingPatterns = [
-                            'load', 'submit', 'sending', 'pending',
-                            'processing', 'waiting', 'spinner'
-                        ];
-                        for (const p of loadingPatterns) {
-                            if (cls.includes(p)) return 'loading-class';
-                        }
-                        
-                        // Check if button text changed (e.g. "Submit" -> "Sending...")
-                        const originalText = btn.textContent || btn.value || '';
-                        if (originalText.toLowerCase().includes('send') ||
-                            originalText.toLowerCase().includes('load') ||
-                            originalText.toLowerCase().includes('wait') ||
-                            originalText.toLowerCase().includes('process')) {
-                            return 'text-changed';
-                        }
-                        
-                        // Check opacity/pointer-events (visual disable)
-                        const style = window.getComputedStyle(btn);
-                        if (style.pointerEvents === 'none') return 'pointer-none';
-                        if (parseFloat(style.opacity) < 0.5) return 'opacity-reduced';
+                    for (const p of loadingPatterns) {
+                        if (cls.includes(p)) return 'loading-class';
                     }
+                    
+                    // Check if button text changed (relative to initial text, not just naive match)
+                    const currentText = btn.textContent || btn.value || '';
+                    if (currentText.trim() !== oldText.trim()) {
+                        return 'text-changed';
+                    }
+                    
+                    // Check opacity/pointer-events (visual disable)
+                    const style = window.getComputedStyle(btn);
+                    if (style.pointerEvents === 'none') return 'pointer-none';
+                    if (parseFloat(style.opacity) < 0.5) return 'opacity-reduced';
+                    
                     return 'interactive';
                 }
-            """)
+            """, [submit_selector, btn_initial_text])
             
             # Check 2: Was there any visual change after first click?
             # (spinner, loading overlay, any DOM change)
@@ -1267,8 +1263,25 @@ class TestExecutor:
             
             post_count = request_count["value"]
             
-            # Determine result with improved logic
-            if button_state != 'interactive':
+            # Determine result with improved logic using dual signals
+            signal_a = post_count > 1
+            signal_b = (
+                button_state == 'interactive' and 
+                not visual_changed and 
+                post_count == 0 and 
+                page.url == initial_url
+            )
+            
+            if signal_a or signal_b:
+                result["duplicate_prevented"] = False
+                result["status"] = "fail"
+                if signal_a:
+                    result["failure_reason"] = f"Double-click sent {post_count} POST requests — no duplicate prevention detected"
+                    result["confidence"] = 100
+                else:
+                    result["failure_reason"] = "Submit button remains enabled after click — no disable-on-submit protection detected. Rapid clicks may cause duplicate actions."
+                    result["confidence"] = 80
+            elif button_state != 'interactive':
                 result["duplicate_prevented"] = True
                 result["prevention_mechanism"] = f"button_{button_state}"
                 result["status"] = "pass"
@@ -1283,20 +1296,13 @@ class TestExecutor:
                 result["observations"].append(
                     "Loading indicator appeared — duplicate submit prevented"
                 )
-            elif post_count <= 1:
+            else:
                 result["duplicate_prevented"] = True
                 result["prevention_mechanism"] = "single_request_only"
                 result["status"] = "pass"
                 result["observations"].append(
                     f"Only {post_count} POST request(s) fired — "
                     f"duplicate submit prevented at network level"
-                )
-            else:
-                result["duplicate_prevented"] = False
-                result["status"] = "fail"
-                result["failure_reason"] = (
-                    f"Double-click sent {post_count} POST requests — "
-                    f"no duplicate prevention detected"
                 )
             
             result["observations"].append(

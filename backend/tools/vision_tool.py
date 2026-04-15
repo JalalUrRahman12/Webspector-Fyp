@@ -689,6 +689,102 @@ Only include bugs with confidence ≥ 70. Return [] if no bugs found.
             return []
 
     # ------------------------------------------------------------------
+    # Stage 1.5: Responsiveness Checks (Change 5)
+    # ------------------------------------------------------------------
+    
+    def check_responsiveness(self, screenshots: dict) -> dict:
+        """
+        Analyzes tablet and mobile screenshots for responsiveness bugs.
+        """
+        result = {
+            "tablet": {"issues": [], "is_responsive": None},
+            "mobile": {"issues": [], "is_responsive": None}
+        }
+        
+        tablet_path = screenshots.get("tablet")
+        mobile_path = screenshots.get("mobile")
+        
+        if not tablet_path or not os.path.exists(tablet_path):
+            print("[VisionTool] Tablet screenshot missing for responsiveness check.")
+            return result
+        if not mobile_path or not os.path.exists(mobile_path):
+            print("[VisionTool] Mobile screenshot missing for responsiveness check.")
+            return result
+            
+        model_id = router.select_model(task_type="detect_bugs", complexity="medium", use_case="testing")
+        
+        tablet_prompt = """You are a QA engineer examining a website at tablet viewport (768px wide). Analyze this screenshot and identify any responsiveness issues. Look for: content or elements that overflow beyond the screen edge, text that is too small to read comfortably on a tablet, elements that overlap or collide, navigation menus that appear broken or collapsed incorrectly, images that are distorted or improperly sized, horizontal scrollbars that should not be present, buttons or links that are too small to tap easily, and any layout that looks clearly wrong for this screen size. Be specific about what element looks broken and why.
+
+CRITICAL RULE for is_responsive field:
+Set is_responsive: FALSE only when the layout is 
+FUNCTIONALLY BROKEN — meaning:
+  - Content overflows screen edge making it unreadable
+  - Navigation links are truncated/hidden making them
+    untappable or unusable
+  - Form fields are too narrow to type in
+  - Primary content is inaccessible or overlapping
+  - Critical buttons are cut off or unreachable
+
+Set is_responsive: TRUE (with issues noted) when:
+  - Images are smaller than ideal but still visible
+  - Spacing is suboptimal but content is readable
+  - Layout looks less polished but is still usable
+  - Minor aesthetic improvements are possible
+
+A page that LOOKS slightly off but WORKS correctly
+on a viewport = is_responsive: true with warnings.
+
+Return your findings as a JSON object with two keys: "is_responsive" (boolean) and "issues" (list). Each issue should have keys: {"issue_description": "...", "severity": "major|minor", "confidence": 85}."""
+
+        mobile_prompt = """You are a QA engineer examining a website at mobile viewport (375px wide). Analyze this screenshot and identify any responsiveness issues. Look for: content or elements that overflow beyond the screen edge, text that is too small to read on mobile, elements that overlap or collide with each other, navigation menus that appear broken, images that are distorted, horizontal scrollbars, buttons or tap targets smaller than 44px approximate visual size, text that requires horizontal scrolling to read, and any layout that looks clearly wrong for a phone screen. Be specific.
+
+CRITICAL RULE for is_responsive field:
+Set is_responsive: FALSE only when the layout is 
+FUNCTIONALLY BROKEN — meaning:
+  - Content overflows screen edge making it unreadable
+  - Navigation links are truncated/hidden making them
+    untappable or unusable
+  - Form fields are too narrow to type in
+  - Primary content is inaccessible or overlapping
+  - Critical buttons are cut off or unreachable
+
+Set is_responsive: TRUE (with issues noted) when:
+  - Images are smaller than ideal but still visible
+  - Spacing is suboptimal but content is readable
+  - Layout looks less polished but is still usable
+  - Minor aesthetic improvements are possible
+
+A page that LOOKS slightly off but WORKS correctly
+on a viewport = is_responsive: true with warnings.
+
+Return your findings as a JSON object with two keys: "is_responsive" (boolean) and "issues" (list). Each issue should have keys: {"issue_description": "...", "severity": "major|minor", "confidence": 85}."""
+        
+        try:
+            tablet_res = self._call_model(model_id, tablet_prompt, tablet_path, "detect_bugs")
+            mobile_res = self._call_model(model_id, mobile_prompt, mobile_path, "detect_bugs")
+            
+            if isinstance(tablet_res, dict):
+                result["tablet"]["issues"] = tablet_res.get("issues", [])
+                result["tablet"]["is_responsive"] = tablet_res.get("is_responsive", len(result["tablet"]["issues"]) == 0)
+            elif isinstance(tablet_res, list):
+                result["tablet"]["issues"] = tablet_res
+                result["tablet"]["is_responsive"] = len(tablet_res) == 0
+                
+            if isinstance(mobile_res, dict):
+                result["mobile"]["issues"] = mobile_res.get("issues", [])
+                result["mobile"]["is_responsive"] = mobile_res.get("is_responsive", len(result["mobile"]["issues"]) == 0)
+            elif isinstance(mobile_res, list):
+                result["mobile"]["issues"] = mobile_res
+                result["mobile"]["is_responsive"] = len(mobile_res) == 0
+            
+        except Exception as e:
+            print(f"[VisionTool] Responsiveness vision call failed due to quota or other error: {e}")
+            return {"skipped": True, "reason": "quota_exceeded", "error": str(e)}
+            
+        return result
+
+
+    # ------------------------------------------------------------------
     # Model dispatch
     # ------------------------------------------------------------------
 

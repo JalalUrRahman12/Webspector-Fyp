@@ -163,9 +163,34 @@ class BrowserTool:
 
             # Screenshot — viewport-aware filename
             safe_name = url.replace("://", "_").replace("/", "_").replace("?", "_")[:70]
+            
+            # Change 5 Part A: Multi-viewport screenshots
+            screenshots_dict = {}
+            
+            # Desktop (original)
             screenshot_path = str(self.screenshots_dir / f"{safe_name}_{viewport_name}.png")
             page.screenshot(path=screenshot_path, full_page=True)
-            print(f"[BrowserTool] Screenshot: {screenshot_path}")
+            screenshots_dict["desktop"] = screenshot_path
+            print(f"[BrowserTool] Screenshot (desktop): {screenshot_path}")
+            
+            # Tablet
+            tablet_path = str(self.screenshots_dir / f"{safe_name}_{viewport_name}_tablet.png")
+            page.set_viewport_size({"width": 768, "height": 1024})
+            page.wait_for_timeout(1500)
+            page.screenshot(path=tablet_path, full_page=True)
+            screenshots_dict["tablet"] = tablet_path
+            print(f"[BrowserTool] Screenshot (tablet): {tablet_path}")
+            
+            # Mobile
+            mobile_path = str(self.screenshots_dir / f"{safe_name}_{viewport_name}_mobile.png")
+            page.set_viewport_size({"width": 375, "height": 812})
+            page.wait_for_timeout(1500)
+            page.screenshot(path=mobile_path, full_page=True)
+            screenshots_dict["mobile"] = mobile_path
+            print(f"[BrowserTool] Screenshot (mobile): {mobile_path}")
+            
+            # Restore viewport
+            page.set_viewport_size({"width": viewport_width, "height": viewport_height})
 
             # DOM structure
             dom_structure: dict = page.evaluate("""() => ({
@@ -197,14 +222,23 @@ class BrowserTool:
                     form_index: idx,
                     action:     form.action || '',
                     method:     (form.method || 'get').toUpperCase(),
-                    fields: Array.from(form.querySelectorAll('input,select,textarea')).map(el => ({
-                        type:        el.type || el.tagName.toLowerCase(),
-                        name:        el.name  || '',
-                        id:          el.id    || '',
-                        required:    el.required,
-                        placeholder: el.placeholder || '',
-                        value:       el.type === 'password' ? '[REDACTED]' : (el.value || ''),
-                    })),
+                    fields: Array.from(form.querySelectorAll('input,select,textarea')).map(el => {
+                        const tagName = el.tagName.toLowerCase();
+                        const type = tagName === 'select'
+                            ? 'select'
+                            : tagName === 'textarea'
+                            ? 'textarea'
+                            : (el.getAttribute('type') || 'text');
+                        return {
+                            tagName:     tagName,
+                            type:        type,
+                            name:        el.name  || '',
+                            id:          el.id    || '',
+                            required:    el.required,
+                            placeholder: el.placeholder || '',
+                            value:       el.type === 'password' ? '[REDACTED]' : (el.value || ''),
+                        };
+                    }),
                 }));
             }""")
 
@@ -242,7 +276,8 @@ class BrowserTool:
                     "width":  viewport_width,
                     "height": viewport_height,
                 },
-                "screenshot_path":  screenshot_path,
+                "screenshot_path":  screenshots_dict["desktop"],
+                "screenshots":      screenshots_dict,
                 "dom":              dom_structure,
                 "links":            links,
                 "forms":            forms,

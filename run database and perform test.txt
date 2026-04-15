@@ -1,0 +1,16 @@
+docker start webspector-db
+
+
+Invoke-RestMethod -Uri http://localhost:8000/api/test/submit -Method POST -ContentType "application/json" -Body '{"url":"https://aquamarine-crostata-01ee57.netlify.app/","mode":"agentic_complete"}'
+
+
+Job ID note karo, phir status check karo:
+
+powershell
+Invoke-RestMethod -Uri http://localhost:8000/api/test/{job_id}/status -Method GET
+
+
+"completed" aane ke baad report download karo:
+
+powershell
+Invoke-RestMethod -Uri http://localhost:8000/api/test/126/report -Method GET | ConvertTo-Json -Depth 15 | Out-File -FilePath report_126.json -Encoding utf8

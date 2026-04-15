@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import urllib.request
 import urllib.error
+import socket
 from datetime import datetime
 from typing import Dict, List
 from urllib.parse import urljoin, urlparse
@@ -115,6 +116,30 @@ class LinkChecker:
             if not any(lk["href"].startswith(s) for s in self.SKIP_SCHEMES)
         ]
 
+    def _check_external_link_dns(self, url):
+        """
+        Quick DNS resolution check for external links.
+        Generic — works for any domain.
+        Returns: "ok", "broken", or "skipped"
+        """
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            hostname = parsed.netloc
+            if not hostname:
+                return "skipped"
+            
+            # DNS resolution check with 5 second timeout
+            socket.setdefaulttimeout(5)
+            socket.gethostbyname(hostname)
+            return "ok"  # DNS resolved — link likely works
+            
+        except socket.gaierror:
+            # DNS failed — domain doesn't exist
+            return "broken"
+        except Exception:
+            return "skipped"  # Unknown error — don't flag
+
     def _check_link(self, link: Dict) -> Dict:
         result = {
             **link,
@@ -125,14 +150,23 @@ class LinkChecker:
             "response_time_ms": None,
         }
 
-        # Skip external links (avoid slowdowns, network restrictions)
-        if link.get("is_external"):
-            result["status"] = "external"
-            return result
-
         # Skip non-HTTP schemes
         if link.get("protocol") not in ("http", "https", ""):
             result["status"] = "skipped"
+            return result
+
+        # Check external links
+        if link.get("is_external"):
+            dns_result = self._check_external_link_dns(link["href"])
+            from urllib.parse import urlparse
+            hostname = urlparse(link["href"]).netloc
+            print(f"[LinkChecker] External DNS check: {hostname} → {dns_result}")
+            if dns_result == "broken":
+                result["status"] = "broken"
+                result["error"] = "DNS resolution failed — domain unreachable"
+                result["status_code"] = None
+            else:
+                result["status"] = "external"
             return result
 
         t0 = datetime.utcnow()

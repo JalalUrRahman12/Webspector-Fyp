@@ -189,6 +189,10 @@ class AgenticOrchestrator:
 
         understanding["_screenshot_path"] = screenshot_path
 
+        screenshots = obs.get("screenshots", {})
+        if screenshots:
+            understanding["responsiveness"] = self.vision_tool.check_responsiveness(screenshots)
+
         # Phase 4.5: DOM semantics
         dom_info = self._build_dom_info(obs, label_map)
         understanding["dom_structure"]  = dom_info
@@ -1320,8 +1324,64 @@ CRITICAL OUTPUT REQUIREMENTS:
         
         return self._build_final_report(all_bugs, page_understanding, test_plan, test_results)
 
+    def _dedup_console_errors(self, semantic_issues):
+        seen = set()
+        result = []
+        for issue in semantic_issues:
+            if issue.get("detection_method") != "console_capture":
+                result.append(issue)
+                continue
+            key = issue.get(
+                "issue_description", ""
+            )[:80].strip()
+            if key not in seen:
+                seen.add(key)
+                result.append(issue)
+        return result
+
+    def _dedup_semantic_issues(self, semantic_issues):
+        url_issues = {}
+        no_url = []
+        for issue in semantic_issues:
+            url_val = issue.get("field_label")
+            if not url_val or not str(url_val).startswith("http"):
+                no_url.append(issue)
+                continue
+            if url_val not in url_issues:
+                url_issues[url_val] = []
+            url_issues[url_val].append(issue)
+        
+        result = []
+        for url_val, issues in url_issues.items():
+            if len(issues) == 1:
+                result.extend(issues)
+                continue
+            types = [i.get("actual_type") for i in issues]
+            if ("broken_image" in types and 
+                "network_failure" in types):
+                # Keep only broken_image (more descriptive)
+                result.extend([
+                    i for i in issues 
+                    if i.get("actual_type") == "broken_image"
+                ])
+            else:
+                result.extend(issues)
+        
+        result.extend(no_url)
+        return result
+
     def _analyze_observations(self, url: str, understanding: dict) -> list:
-        semantic_issues = understanding.get("semantic_issues", [])
+        original = understanding.get("semantic_issues", [])
+        
+        # Step 1: Remove duplicate console errors (same message)
+        semantic_issues = self._dedup_console_errors(original)
+        
+        # Step 2: Merge network_failure + broken_image same URL
+        semantic_issues = self._dedup_semantic_issues(semantic_issues)
+        
+        print(f"[Dedup] Before: {len(original)} issues")
+        print(f"[Dedup] After: {len(semantic_issues)} issues")
+        
         if not semantic_issues:
             return []
 
@@ -1444,6 +1504,9 @@ TEST EXECUTION SUMMARY:
 Total tests run: {total_tests}
 Tests failed: {failed_tests}
 
+RESPONSIVENESS FINDINGS (Tablet & Mobile):
+{json.dumps(understanding.get('responsiveness', {}), indent=2)}
+
 DETAILED RESULTS:
 {summary_text}
 
@@ -1458,6 +1521,20 @@ Rules:
 - If 'dup_submit' duplicate_prevented is false, raise Medium severity bug.
 - Check 'max_length_checks': if no limit enforced, raise Low/Medium bug.
 - Accessibility: raise bugs for FAIL statuses (e.g. Keyboard navigation, Focus indicators, Labels).
+
+DEDUPLICATION RULES — YOU MUST FOLLOW THESE:
+
+Rule 1 — Same URL, multiple detection types:
+If a network failure AND a broken image are both reported for the exact same URL, combine them into ONE bug. Use type "broken_image" as the primary. Put network failure details in the evidence field. Never create two separate bugs for the same broken resource.
+
+Rule 2 — Cascading JS errors:
+If multiple console errors clearly originate from the same root cause (e.g., a script that failed to load causes 3 downstream errors), group them into ONE bug. The title should describe the root cause. List all individual errors in the evidence field as a numbered list. Never create one bug per error line.
+
+Rule 3 — Exact duplicates:
+If the same error message appears multiple times in the logs, count it as ONE occurrence. Do not create multiple bugs for repeated identical errors.
+
+Rule 4 — Consequence bugs:
+If Bug X directly causes Bug Y (e.g., a broken analytics script causes an initAnalyticsTracker reference error), report only the root cause (Bug X). Mention the consequence in the description. Do not report the consequence as a separate bug.
 
 Return ONLY valid JSON, no markdown:
 {{
@@ -1522,7 +1599,9 @@ Return ONLY valid JSON, no markdown:
                 "bugs_found": len(unique_bugs),
                 "critical_bugs": crit_count,
                 "major_bugs": maj_count,
-                "minor_bugs": min_count
+                "minor_bugs": min_count,
+                "responsiveness_tested": True,
+                "viewports_checked": ["desktop", "tablet", "mobile"]
             },
             "issue_analysis": {
                 "by_severity": {"critical": crit_count, "major": maj_count, "minor": min_count},
@@ -2018,15 +2097,14 @@ Return ONLY valid JSON, no markdown:
             })
 
         #  Interaction 
-        # Reset button detection (type-based, no English text)
         plan["interaction_tests"].append({
-            "test_id":            "i1",
-            "interaction_type":   "click",
-            "test_name":          "Click reset/clear button",
-            "target":             "button[type='reset'], [class*='reset'], [class*='clear']",
-            "action_description": "Click reset after filling form fields",
-            "verify_result":      "Fields should clear to empty state",
-            "why_test":           "Reset functionality is expected in forms",
+            "test_id": "i1",
+            "interaction_type": "click",
+            "test_name": "Submit form with valid data and verify feedback",
+            "target": "button[type='submit'], input[type='submit']",
+            "action_description": "Fill all detected fields with contextually valid test data and click the primary submit button",
+            "verify_result": "A success message, redirect, confirmation text, or any visible page change should occur after submission",
+            "why_test": "Core user flow — form must complete successfully with valid input"
         })
 
         #  Edge case 

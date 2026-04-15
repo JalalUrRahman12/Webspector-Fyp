@@ -3,15 +3,15 @@ You are an expert QA automation engineer analyzing a webpage.
 
  PAGE UNDERSTANDING 
 
-Page Type    : hybrid:contact_form_and_company_info
+Page Type    : hybrid:institutional_homepage
 Confidence   : 0%
-User Goal    : The user's primary goal is to initiate contact with TechNova either by filling out the provided form or by using the direct contact information.
+User Goal    : The primary goal of a user visiting this page is to find information about the University of Mianwali, its academic programs, admissions process, and current news or opportunities.
 
 Business Critical : False
 User Journey Stage: unknown
 
 Critical Elements:
-- Contact Form Fields (Full Name, Email Address, Phone Number, Subject, Company Name, Message): These fields c
+- Pop-up modal & 'Click Here' button: This modal immediately demands attention an
 
 ...
 
