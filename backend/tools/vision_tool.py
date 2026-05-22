@@ -52,8 +52,10 @@ class VisionTool:
     At least one client must successfully initialise for the tool to be usable.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, provider: str = None) -> None:
         print("\n[VisionTool] Initialising Multi-Model Vision System…")
+        self.active_provider = provider or config.ACTIVE_AI_PROVIDER
+        print(f"[VisionTool] Active provider: {self.active_provider.upper()}")
         print(f"[VisionTool] Primary model : {config.VISION_MODEL}")
 
         self.gemini_client:     Optional[genai.GenerativeModel] = None  # set by _init_gemini
@@ -173,7 +175,7 @@ class VisionTool:
                      "medium"  if (n_forms == 1 or n_buttons > 3)  else "simple"
 
         model_id = router.select_model(
-            task_type="understand", complexity=complexity, use_case=use_case
+            task_type="understand", complexity=complexity, use_case=use_case, provider=self.active_provider
         )
         print(f"[VisionTool] Model: {model_id}  |  Complexity: {complexity}")
 
@@ -340,7 +342,7 @@ Return ONLY this JSON (no markdown, no extra text):
         )
 
         model_id = router.select_model(
-            task_type="detect_bugs", complexity=complexity, use_case=use_case
+            task_type="detect_bugs", complexity=complexity, use_case=use_case, provider=self.active_provider
         )
         print(f"[VisionTool] Model: {model_id}  |  Complexity: {complexity}")
 
@@ -588,7 +590,7 @@ Only include bugs with confidence ≥ 70. Use empty bugs array if none found.
         )
 
         model_id = router.select_model(
-            task_type="detect_bugs", complexity="medium", use_case=use_case
+            task_type="detect_bugs", complexity="medium", use_case=use_case, provider=self.active_provider
         )
 
         checklist      = self._get_detailed_checklist(page_cat, viewport_type)
@@ -711,7 +713,7 @@ Only include bugs with confidence ≥ 70. Return [] if no bugs found.
             print("[VisionTool] Mobile screenshot missing for responsiveness check.")
             return result
             
-        model_id = router.select_model(task_type="detect_bugs", complexity="medium", use_case="testing")
+        model_id = router.select_model(task_type="detect_bugs", complexity="medium", use_case="testing", provider=self.active_provider)
         
         tablet_prompt = """You are a QA engineer examining a website at tablet viewport (768px wide). Analyze this screenshot and identify any responsiveness issues. Look for: content or elements that overflow beyond the screen edge, text that is too small to read comfortably on a tablet, elements that overlap or collide, navigation menus that appear broken or collapsed incorrectly, images that are distorted or improperly sized, horizontal scrollbars that should not be present, buttons or links that are too small to tap easily, and any layout that looks clearly wrong for this screen size. Be specific about what element looks broken and why.
 
@@ -804,12 +806,17 @@ Return your findings as a JSON object with two keys: "is_responsive" (boolean) a
                 return result
             print(f"[VisionTool] ⚠️  {model_id} returned invalid structure — trying fallback")
         except Exception as exc:
+            exc_str = str(exc)
             print(f"[VisionTool] ❌ {model_id} failed: {exc}")
             if not config.ENABLE_FALLBACK:
-                return self._get_safe_default(str(exc), task)
+                if "429" in exc_str or "Quota" in exc_str or "ResourceExhausted" in str(type(exc).__name__):
+                    print(f"[VisionTool] ❌ FATAL QUOTA ERROR. Terminating test immediately.")
+                    raise RuntimeError("AI Quota Limit Reached")
+                return self._get_safe_default(exc_str, task)
 
         # Fallback chain
-        for fb in router.get_fallback_models(model_id):
+        quota_hit = False
+        for fb in router.get_fallback_models(model_id, provider=self.active_provider):
             print(f"[VisionTool] 🔄 Fallback: {fb}")
             try:
                 result = self._call_model(fb, prompt, screenshot_path, task)
@@ -817,7 +824,14 @@ Return your findings as a JSON object with two keys: "is_responsive" (boolean) a
                     print(f"[VisionTool] ✅ Fallback succeeded with {fb}")
                     return result
             except Exception as exc:
+                exc_str = str(exc)
+                if "429" in exc_str or "Quota" in exc_str or "ResourceExhausted" in str(type(exc).__name__):
+                    quota_hit = True
                 print(f"[VisionTool] ❌ Fallback {fb} failed: {exc}")
+
+        if quota_hit:
+            print(f"[VisionTool] ❌ FATAL QUOTA ERROR during fallback. Terminating test immediately.")
+            raise RuntimeError("AI Quota Limit Reached")
 
         print("[VisionTool] ❌ All models failed — returning safe default")
         return self._get_safe_default("all_models_failed", task)
@@ -882,19 +896,14 @@ Return your findings as a JSON object with two keys: "is_responsive" (boolean) a
 
         from google.api_core.exceptions import ResourceExhausted
 
-        max_attempts = 3
-        for attempt in range(max_attempts):
-            try:
-                response = model.generate_content([prompt, image], safety_settings=safety)
-                text = response.text
-                print(f"[VisionTool] Gemini response ({len(text)} chars): {text[:200]}…")
-                return self._extract_json(text)
-            except ResourceExhausted as e:
-                if attempt < max_attempts - 1:
-                    print(f"[VisionTool] ⚠️ Gemini rate limit (429) on attempt {attempt+1}. Retrying in 15s...")
-                    time.sleep(15)
-                else:
-                    raise e
+        try:
+            response = model.generate_content([prompt, image], safety_settings=safety)
+            text = response.text
+            print(f"[VisionTool] Gemini response ({len(text)} chars): {text[:200]}…")
+            return self._extract_json(text)
+        except ResourceExhausted as e:
+            print(f"[VisionTool] ❌ Gemini rate limit (429) reached.")
+            raise RuntimeError("AI Quota Limit Reached")
 
     def _call_claude(self, model_id: str, prompt: str, screenshot_path: str) -> dict | list:
         if not self.anthropic_client:
@@ -920,16 +929,10 @@ Return your findings as a JSON object with two keys: "is_responsive" (boolean) a
             ],
         }]
 
-        # Claude 4.6 extended thinking (adaptive / enabled)
-        extra: dict = {}
-        if "4-6" in model_id and config.CLAUDE_THINKING_MODE != "disabled":
-            extra["thinking"] = {"type": "enabled", "budget_tokens": 5000}
-
         response = self.anthropic_client.messages.create(
             model=model_id,
             max_tokens=8000,
             messages=messages,
-            **extra,
         )
 
         # Concatenate text blocks (skip thinking blocks)
@@ -1204,7 +1207,7 @@ Return your findings as a JSON object with two keys: "is_responsive" (boolean) a
         if not os.path.exists(screenshot_path):
             return {"error": f"Screenshot not found: {screenshot_path}"}
 
-        model_id = router.select_model("understand", "medium")
+        model_id = router.select_model("understand", "medium", provider=self.active_provider)
         prompt = f"""Analyse this {viewport_type} webpage screenshot and return STRICT JSON:
 {{
   "page_type": "<category>", "site_category": "<category>",

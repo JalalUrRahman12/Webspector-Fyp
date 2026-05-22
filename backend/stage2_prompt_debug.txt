@@ -3,15 +3,16 @@ You are an expert QA automation engineer analyzing a webpage.
 
  PAGE UNDERSTANDING 
 
-Page Type    : hybrid:institutional_homepage
+Page Type    : contact_form
 Confidence   : 0%
-User Goal    : The primary goal of a user visiting this page is to find information about the University of Mianwali, its academic programs, admissions process, and current news or opportunities.
+User Goal    : Submit a contact inquiry to the organization by filling out and sending the form.
 
 Business Critical : False
 User Journey Stage: unknown
 
 Critical Elements:
-- Pop-up modal & 'Click Here' button: This modal immediately demands attention an
+- Full Name required text input: Required field; form cannot be submitted without it
+- Email Address required text input: Required field and primary contact identifier; must validate proper email f
 
 ...
 

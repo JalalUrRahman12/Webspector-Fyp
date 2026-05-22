@@ -19,7 +19,8 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Any
+from pydantic import BaseModel, Field, field_validator, ConfigDict
 
 from tools.vision_tool import VisionTool
 from tools.browser_tool import BrowserTool
@@ -28,6 +29,49 @@ from agents.test_executors import TestExecutor
 from agents.link_checker import LinkChecker
 from agents.image_validator import ImageValidator
 
+ALLOWED_CATEGORIES = [
+    "Accessibility", "Forms & Validation", "Responsiveness",
+    "Navigation & Links", "Console & Network", "Performance", "Content", "Security",
+    "HTML Structure", "Visual Layout", "JavaScript Errors", "General"
+]
+
+class ReportBug(BaseModel):
+    model_config = ConfigDict(extra='allow')
+    category: str = Field(default="General")
+    reproduction_steps: list[str] = Field(default_factory=list)
+    
+    @field_validator("category", mode="before")
+    @classmethod
+    def validate_category(cls, category: Any) -> str:
+        if not category or not isinstance(category, str):
+            return "General"
+            
+        cat_lower = category.strip().lower()
+        
+        # Explicitly reject known detection methods
+        invalid_categories = [
+            "visual analysis", "dom analysis", "screenshot analysis", 
+            "automated test", "manual check", "responsiveness findings"
+        ]
+        if cat_lower in invalid_categories:
+            return "General"
+            
+        for cat in ALLOWED_CATEGORIES:
+            if cat_lower == cat.lower():
+                return cat
+                
+        if not category or category.strip() == "":
+            return "General"
+            
+        return "General"
+
+    @field_validator("reproduction_steps", mode="before")
+    @classmethod
+    def strip_step_numbers(cls, v: Any) -> list[str]:
+        if not isinstance(v, list):
+            return []
+        import re
+        return [re.sub(r"^\d+\.\s*", "", str(step)) for step in v]
 
 class AgenticOrchestrator:
     """
@@ -57,18 +101,18 @@ class AgenticOrchestrator:
         "crisp.chat"
     ]
 
-    def __init__(self) -> None:
-        self.vision_tool  = VisionTool()
+    def __init__(self, provider: str = None) -> None:
+        self.vision_tool  = VisionTool(provider=provider)
         self.browser_tool = BrowserTool(headless=True, screenshots_dir="screenshots")
-        self.llm          = LLMAgent()
+        self.llm          = LLMAgent(provider=provider)
         self.executor     = TestExecutor(vision_tool=self.vision_tool)
-        print("[AgenticOrchestrator] Initialized")
+        print(f"[AgenticOrchestrator] Initialized with provider: {provider or 'default'}")
 
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
 
-    def test_agentic(self, url: str) -> dict:
+    def test_agentic(self, url: str, update_stage=None, job_id: int = None, job_service=None) -> dict:
         """
         Run a complete 4-stage agentic QA test on *url*.
 
@@ -79,9 +123,12 @@ class AgenticOrchestrator:
         start_time = datetime.utcnow()
 
         #  STAGE 1: OBSERVE & UNDERSTAND 
+        if job_id and job_service:
+            job_service.update_stage(job_id, 1)
         print(f"\n{'='*70}")
-        print("[Agentic]  STAGE 1: Observing and understanding page...")
+        print("[Agentic] Stage 1 starting...")
         print(f"{'='*70}")
+        if update_stage: update_stage(1)
 
         page_understanding = self._stage1_understand(url)
 
@@ -94,9 +141,12 @@ class AgenticOrchestrator:
         )
 
         #  STAGE 2: AI GENERATES TEST PLAN 
+        if job_id and job_service:
+            job_service.update_stage(job_id, 2)
         print(f"\n{'='*70}")
-        print("[Agentic]  STAGE 2: AI generating custom test plan...")
+        print("[Agentic] Stage 2 starting...")
         print(f"{'='*70}")
+        if update_stage: update_stage(2)
 
         test_plan = self._stage2_generate_plan(page_understanding)
 
@@ -108,18 +158,24 @@ class AgenticOrchestrator:
         print(f"  Security tests    : {len(test_plan.get('security_tests', []))}")
 
         #  STAGE 3: EXECUTE TEST PLAN 
+        if job_id and job_service:
+            job_service.update_stage(job_id, 3)
         print(f"\n{'='*70}")
-        print("[Agentic]  STAGE 3: Executing test plan...")
+        print("[Agentic] Stage 3 starting...")
         print(f"{'='*70}")
+        if update_stage: update_stage(3)
 
         test_results = self._stage3_execute(url, test_plan, page_understanding)
 
         print(f"\n[Agentic] Execution complete.")
 
         #  STAGE 4: AI ANALYZES RESULTS 
+        if job_id and job_service:
+            job_service.update_stage(job_id, 4)
         print(f"\n{'='*70}")
-        print("[Agentic]  STAGE 4: AI analyzing results...")
+        print("[Agentic] Stage 4 starting...")
         print(f"{'='*70}")
+        if update_stage: update_stage(4)
 
         report = self._stage4_analyze(
             url, page_understanding, test_plan, test_results
@@ -577,7 +633,6 @@ Return the JSON now:"""
         try:
             raw = self.llm.generate(
                 prompt=prompt,
-                model="gemini-2.5-flash",
                 temperature=0.1,
                 response_format="json",
             )
@@ -808,7 +863,7 @@ Return your response as valid JSON with this exact structure:
 Return the JSON now:"""
 
         try:
-            raw = self.llm.generate(prompt=prompt, model="gemini-2.5-flash",
+            raw = self.llm.generate(prompt=prompt,
                                     temperature=0.1, response_format="json")
             parsed = self._parse_json_safely(raw, fallback={"semantic_issues": []})
             raw_issues = parsed.get("semantic_issues", [])
@@ -961,7 +1016,6 @@ Return the JSON now:"""
 
             raw_json = self.llm.generate(
                 prompt=prompt,
-                model="gemini-2.5-flash",
                 temperature=0.4,
                 response_format="json",
             )
@@ -1400,11 +1454,13 @@ Return ONLY valid JSON, no markdown:
   "bugs_found": [
     {{
       "bug_id": "obs1",
-      "title": "Short specific title",
+      "title": "Short specific title (MUST NOT include severity, category, or section as a prefix. Write only the specific issue description. BAD: 'Accessibility: Missing focus', GOOD: 'Missing focus indicators')",
       "description": "Clear description of the bug",
       "severity": "critical | major | minor",
       "confidence": 0-100,
       "test_that_found_it": "observation",
+      "detection_method": "How it was found (e.g. image_validator, link_checker, network_monitor, etc.)",
+      "category": "Exactly one of: ['Accessibility', 'Forms & Validation', 'Responsiveness', 'Navigation & Links', 'Console & Network', 'Performance', 'Content', 'Security', 'HTML Structure', 'Visual Layout', 'JavaScript Errors', 'General']",
       "evidence": "What was observed",
       "affected_user_goal": "How this breaks the user goal",
       "business_impact": "Business consequence",
@@ -1416,10 +1472,15 @@ Return ONLY valid JSON, no markdown:
     }}
   ]
 }}
+
+NOTES ON CATEGORY:
+- `detection_method` is internal. `category` MUST be exactly one of the allowed QA categories listed above.
+- IMPORTANT: 'Visual Analysis', 'DOM Analysis', 'Screenshot Analysis' are detection methods — NEVER use them as category values. Category must be exactly one value from this list: [Accessibility, Forms & Validation, Responsiveness, Navigation & Links, Console & Network, Performance, Content, Security, HTML Structure, Visual Layout, JavaScript Errors, General]
+- For failed script loads or network errors, category MUST be 'Console & Network'.
+- For broken images or 404s, category MUST be 'Navigation & Links'.
 """
         raw_json = self.llm.generate(
             prompt=prompt,
-            model="gemini-2.5-flash",
             temperature=0.2,
             response_format="json",
         )
@@ -1441,10 +1502,10 @@ Return ONLY valid JSON, no markdown:
                     "observations":  r.get("observations", [])[:2],
                     "vulnerability_found": r.get("vulnerability_found", False),
                 }
-                if "max_length_checks" in r:
+                if "max_length_checks" in r and isinstance(r["max_length_checks"], list):
                     max_checks = r["max_length_checks"]
-                    no_limit_fields = [c for c in max_checks if c.get("no_limit_enforced")]
-                    has_limit_fields = [c for c in max_checks if c.get("has_maxlength")]
+                    no_limit_fields = [c for c in max_checks if isinstance(c, dict) and c.get("no_limit_enforced")]
+                    has_limit_fields = [c for c in max_checks if isinstance(c, dict) and c.get("has_maxlength")]
                     if no_limit_fields or has_limit_fields:
                         entry["observations"].append(
                             f"MAX_LENGTH_ISSUE: {len(no_limit_fields)} fields "
@@ -1458,15 +1519,15 @@ Return ONLY valid JSON, no markdown:
                     elif dup_prevented is True:
                         entry["observations"].append(f"DUPLICATE_SUBMIT_OK: Form correctly prevents via {mechanism}.")
 
-                if "post_submission" in r:
+                if "post_submission" in r and isinstance(r["post_submission"], dict):
                     ps = r["post_submission"]
                     post_data = []
-                    sig = ps.get("success_signal", {})
-                    if sig.get("type") == "technical_only":
+                    sig = ps.get("success_signal") or {}
+                    if isinstance(sig, dict) and sig.get("type") == "technical_only":
                         post_data.append("POST_SUB: no visible confirmation (UX bug)")
-                    if ps.get("payload_issues"):
-                        post_data.append(f"PAYLOAD_MISSING: {[p.get('field') for p in ps.get('payload_issues')]}")
-                    if ps.get("console_errors"):
+                    if ps.get("payload_issues") and isinstance(ps.get("payload_issues"), list):
+                        post_data.append(f"PAYLOAD_MISSING: {[p.get('field') for p in ps.get('payload_issues') if isinstance(p, dict)]}")
+                    if ps.get("console_errors") and isinstance(ps.get("console_errors"), list):
                         post_data.append(f"CONSOLE_ERRORS: {len(ps.get('console_errors'))} errors")
                     if post_data:
                         entry["post_submission"] = post_data
@@ -1541,11 +1602,13 @@ Return ONLY valid JSON, no markdown:
   "bugs_found": [
     {{
       "bug_id": "b1",
-      "title": "Short specific title",
+      "title": "Short specific title (MUST NOT include severity, category, or section as a prefix. Write only the specific issue description. BAD: 'Accessibility: Missing focus', GOOD: 'Missing focus indicators')",
       "description": "Clear description of the bug",
       "severity": "critical | major | minor",
       "confidence": 0-100,
       "test_that_found_it": "test_id from the plan",
+      "detection_method": "How it was found (e.g. pattern_match, console_capture, etc.)",
+      "category": "Exactly one of: ['Accessibility', 'Forms & Validation', 'Responsiveness', 'Navigation & Links', 'Console & Network', 'Performance', 'Content', 'Security', 'HTML Structure', 'Visual Layout', 'JavaScript Errors', 'General']",
       "evidence": "What was observed",
       "affected_user_goal": "How this breaks the user goal",
       "business_impact": "Business consequence",
@@ -1557,10 +1620,15 @@ Return ONLY valid JSON, no markdown:
     }}
   ]
 }}
+
+NOTES ON CATEGORY:
+- `detection_method` is internal. `category` MUST be exactly one of the allowed QA categories listed above.
+- IMPORTANT: 'Visual Analysis', 'DOM Analysis', 'Screenshot Analysis' are detection methods — NEVER use them as category values. Category must be exactly one value from this list: [Accessibility, Forms & Validation, Responsiveness, Navigation & Links, Console & Network, Performance, Content, Security, HTML Structure, Visual Layout, JavaScript Errors, General]
+- For failed script loads or network errors, category MUST be 'Console & Network'.
+- For broken images or 404s, category MUST be 'Navigation & Links'.
 """
         raw_json = self.llm.generate(
             prompt=prompt,
-            model="gemini-2.5-flash",
             temperature=0.2,
             response_format="json",
         )
@@ -1577,7 +1645,11 @@ Return ONLY valid JSON, no markdown:
         unique_bugs = []
         seen_titles = set()
         for bug in bugs:
-            t = (bug.get("title") or "Unknown Bug").strip().lower()
+            import re
+            t_orig = bug.get("title") or "Unknown Bug"
+            cleaned_title = re.sub(r'^(?:Critical|Major|Minor|Medium|[A-Z][a-z]+(?:\s&\s[A-Z][a-z]+)?|Contact Form):\s*', '', t_orig, flags=re.IGNORECASE)
+            bug["title"] = cleaned_title
+            t = cleaned_title.strip().lower()
             if t not in seen_titles:
                 seen_titles.add(t)
                 unique_bugs.append(bug)
@@ -1585,6 +1657,18 @@ Return ONLY valid JSON, no markdown:
         # Renumber all bugs sequentially
         for i, bug in enumerate(unique_bugs, 1):
             bug["bug_id"] = f"b{i}"
+
+        # Validate and strip internal IDs
+        validated_bugs = []
+        for bug in unique_bugs:
+            bug = self._strip_internal_test_ids(bug)
+            try:
+                validated_bug = ReportBug(**bug).model_dump()
+                validated_bugs.append(validated_bug)
+            except Exception:
+                bug["category"] = "General"
+                validated_bugs.append(bug)
+        unique_bugs = validated_bugs
 
         crit_count = sum(1 for b in unique_bugs if b.get("severity") == "critical")
         maj_count  = sum(1 for b in unique_bugs if b.get("severity") == "major")
@@ -1618,6 +1702,16 @@ Return ONLY valid JSON, no markdown:
             }
         }
         return report
+
+    def _strip_internal_test_ids(self, bug_dict: dict) -> dict:
+        pattern = re.compile(r'^[A-Za-z]{1,2}\d+$')
+        for field in ['tags', 'badges', 'evidence_ids', 'test_refs']:
+            if isinstance(bug_dict.get(field), list):
+                bug_dict[field] = [
+                    item for item in bug_dict[field] 
+                    if not (isinstance(item, str) and pattern.match(item))
+                ]
+        return bug_dict
 
     # ------------------------------------------------------------------
     # JSON Parsing Helpers

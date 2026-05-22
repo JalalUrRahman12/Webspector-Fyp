@@ -2,108 +2,118 @@
   "visual_tests": [
     {
       "test_id": "v1",
-      "test_name": "Verify form layout and field alignment",
-      "why_critical": "Ensures the contact form is visually appealing, fields are well-aligned, and labels are clearly associated, contributing to a positive user experience."
+      "test_name": "Verify broken image display",
+      "test_description": "Confirm that the image at https://technova-assets.fake-bucket.io/office-photo.jpg fails to load and displays a broken image icon.",
+      "why_important": "Broken images degrade user experience and professionalism.",
+      "priority": "high"
     },
     {
       "test_id": "v2",
-      "test_name": "Check form responsiveness across devices",
-      "why_critical": "Guarantees the contact form is usable and displays correctly on various screen sizes (e.g., mobile, tablet, desktop) without broken layouts or truncated text."
+      "test_name": "Verify image missing alt text",
+      "test_description": "Confirm the image https://images.unsplash.com/photo-1497366216548-37526070297c?w=120&h=80&fit=crop is displayed but lacks descriptive alt text for accessibility.",
+      "why_important": "Missing alt text impacts accessibility for screen reader users.",
+      "priority": "medium"
     }
   ],
   "functional_tests": [
     {
       "test_id": "f1",
       "test_type": "invalid_input",
-      "test_name": "Confirm email field accepts invalid formats due to type='text'",
+      "test_name": "Confirm email field accepts invalid format (type='text' bug)",
       "target_element": "email",
       "test_data": {
-        "email": "not-an-email"
+        "full_name": "Test User",
+        "email": "not-an-email",
+        "message": "Testing email field bug confirmation."
       },
-      "expected_behavior": "Form should submit successfully without client-side email format validation error, confirming the identified bug.",
-      "why_critical": "Directly confirms the semantic bug where 'email' field uses type='text' instead of type='email', preventing browser-level validation."
+      "expected_behavior": "Form submission should succeed, confirming the lack of browser-enforced email validation.",
+      "why_critical": "This confirms a critical bug where the browser won't enforce email format validation, leading to bad data."
     },
     {
       "test_id": "f2",
-      "test_type": "empty_submission",
-      "test_name": "Submit form with all optional fields empty",
-      "target_element": "form",
-      "test_data": {},
-      "expected_behavior": "Form should submit successfully, as all fields are explicitly marked as optional in the DOM.",
-      "why_critical": "Verifies the form's behavior when no user input is provided, respecting the 'optional' attribute for all fields."
+      "test_type": "invalid_input",
+      "test_name": "Confirm phone field accepts non-numeric input (type='text' bug)",
+      "target_element": "phone",
+      "test_data": {
+        "full_name": "Test User",
+        "email": "valid@email.com",
+        "phone": "abc-def-123",
+        "message": "Testing phone field bug confirmation."
+      },
+      "expected_behavior": "Form submission should succeed, confirming the lack of browser-enforced phone number validation.",
+      "why_critical": "This confirms a bug where the browser won't enforce numeric phone input, leading to bad data and poor UX."
     },
     {
       "test_id": "f3",
-      "test_type": "valid_input",
-      "test_name": "Submit form with all fields filled with valid data",
+      "test_type": "empty_submission",
+      "test_name": "Submit form with all fields empty",
       "target_element": "form",
-      "test_data": {
-        "fullName": "Jane Doe",
-        "email": "jane.doe@example.com",
-        "phone": "+1234567890",
-        "subject": "General Inquiry",
-        "message": "This is a test message for a valid submission to the contact form.",
-        "newsletter": true
-      },
-      "expected_behavior": "Form should submit successfully, and a post-submission success message or redirection should be displayed.",
-      "why_critical": "Verifies the primary user goal of successfully submitting an inquiry with complete and valid information."
+      "test_data": {},
+      "expected_behavior": "Form submission should succeed without validation errors, as all fields are marked optional. This indicates a potential business logic flaw.",
+      "why_critical": "Submitting an empty contact form is likely not the desired behavior, even if fields are optional, and could lead to meaningless submissions."
     }
   ],
   "interaction_tests": [
     {
       "test_id": "i1",
       "interaction_type": "click",
-      "test_name": "Click the form submit button",
-      "target": "button[type=submit]",
-      "expected_behavior": "The form submission process should initiate, leading to either validation errors or a successful submission.",
-      "why_test": "Tests the core interaction of submitting the form, essential for the user's goal."
+      "test_name": "Click 'Send Message' button with valid data",
+      "target": "button[type='submit']",
+      "action_description": "Fill all fields with valid data and click the 'Send Message' button.",
+      "verify_result": "Form should submit successfully, showing a success message or redirecting.",
+      "why_test": "Verifies the primary user action of submitting the contact form works as expected."
     },
     {
       "test_id": "i2",
-      "interaction_type": "select",
-      "test_name": "Interact with the 'subject' dropdown",
-      "target": "subject",
-      "expected_behavior": "The dropdown should open, allow selection of an option, and update the field's value correctly.",
-      "why_test": "Ensures the 'subject' select element is functional and allows users to categorize their inquiry."
+      "interaction_type": "click",
+      "test_name": "Click broken 'Careers' link",
+      "target": "a[href='https://technova-solutions.fake-domain.io/careers']",
+      "action_description": "Locate and click the 'Careers' link identified as broken.",
+      "verify_result": "The browser should attempt navigation but fail due to DNS resolution error, confirming the broken link.",
+      "why_test": "Confirms the identified broken link bug, which negatively impacts user navigation and trust."
     }
   ],
   "edge_cases": [
     {
       "test_id": "e1",
-      "test_name": "Submit very long message in 'message' field",
-      "scenario_description": "Enter a message exceeding typical character limits (e.g., 2000 characters) into the 'message' textarea.",
+      "test_name": "Submit very long message in textarea",
+      "scenario_description": "Enter a 2000-character string into the 'message' textarea field.",
       "test_data": {
-        "message": "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. \".repeat(20)\n      },\n      \"expected_behavior": "The form should handle the input gracefully (e.g., truncate, show error, or accept) without breaking the UI or backend.",
+        "full_name": "Edge Case User",
+        "email": "edge@case.com",
+        "message": "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. \".repeat(10)\n      },\n      \"expected_behavior": "The textarea should handle the long input gracefully (e.g., allow scrolling) and the form should submit successfully without truncation or errors.",
       "severity_if_fails": "minor"
     },
     {
       "test_id": "e2",
-      "test_name": "Submit 'fullName' with special characters and emojis",
-      "scenario_description": "Enter a 'fullName' value containing various special characters and emojis.",
+      "test_name": "Submit full name with special characters",
+      "scenario_description": "Enter a name containing various special characters into the 'full_name' field.",
       "test_data": {
-        "fullName": "Jöhn Dœ!@#$%^&*()_+-=[]{};':\",./<>?|\\`~😊"
+        "full_name": "Jal@l Ur R@hm@n! #$%^&*()",
+        "email": "special.char@example.com",
+        "message": "Testing special characters in name field."
       },
-      "expected_behavior": "The form should accept and display the input correctly, or provide appropriate validation if certain characters are disallowed.",
-      "severity_if_fails": "minor"
+      "expected_behavior": "The form should accept and submit the name with special characters without errors or data corruption.",
+      "severity_if_fails": "medium"
     }
   ],
   "security_tests": [
     {
       "test_id": "s1",
-      "test_name": "XSS injection in 'message' field",
+      "test_name": "XSS injection in message textarea",
       "injection_type": "xss",
-      "test_payload": "<script>alert('XSS Vulnerability Detected!')</script>",
+      "test_payload": "<script>alert('XSS Vulnerability Detected!');</script>",
       "target_field": "message",
-      "expected_behavior": "The script should be escaped or sanitized, not executed, preventing a Cross-Site Scripting attack.",
+      "expected_behavior": "The script should be escaped, sanitized, or blocked, not executed in the browser.",
       "severity_if_vulnerable": "critical"
     },
     {
       "test_id": "s2",
-      "test_name": "SQL Injection attempt in 'fullName' field",
+      "test_name": "SQL Injection attempt in full name field",
       "injection_type": "sql_injection",
-      "test_payload": "' OR '1'='1' --",
-      "target_field": "fullName",
-      "expected_behavior": "The input should be treated as literal string data, preventing any backend database manipulation.",
+      "test_payload": "' OR 1=1 --",
+      "target_field": "full_name",
+      "expected_behavior": "The input should be treated as a literal string, preventing any SQL command execution on the backend.",
       "severity_if_vulnerable": "critical"
     }
   ]

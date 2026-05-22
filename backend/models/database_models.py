@@ -53,9 +53,10 @@ class TestJob(Base):
     id: int = Column(Integer, primary_key=True, autoincrement=True, index=True)
 
     # ------------------------------------------------------------------
-    # Target
+    # Target (and Owner)
     # ------------------------------------------------------------------
     url: str = Column(String(2048), nullable=False, doc="Target website URL")
+    user_id: str = Column(String, nullable=True, index=True, doc="Supabase user ID if authenticated")
 
     # ------------------------------------------------------------------
     # Status tracking
@@ -94,6 +95,12 @@ class TestJob(Base):
         Text,
         nullable=True,
         doc="Human-readable error description (only present when FAILED)",
+    )
+    current_stage: int = Column(
+        Integer,
+        nullable=True,
+        default=0,
+        doc="Current running stage (1-4)",
     )
 
     def __repr__(self) -> str:

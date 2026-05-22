@@ -33,23 +33,38 @@ class Settings(BaseSettings):
     DEBUG: bool = Field(default=True)
 
     # ------------------------------------------------------------------
-    # Vision model selection  (VERIFIED API NAMES ONLY)
+    # Active AI Provider
+    # Controls which provider is PRIMARY for all LLM + Vision calls.
+    # Options: "gemini" | "anthropic"
+    # ------------------------------------------------------------------
+    ACTIVE_AI_PROVIDER: Literal["gemini", "anthropic"] = Field(
+        default="gemini",
+        description="Primary AI provider — gemini (free) or anthropic (paid)",
+    )
+
+    # ------------------------------------------------------------------
+    # Vision model selection  (ALL verified API names)
     # ------------------------------------------------------------------
     VISION_MODEL: Literal[
-        # ── Stable FREE (production-ready) ──────────────────────────
+        # ── Gemini Stable FREE ───────────────────────────────────────
         "gemini-2.5-flash",        # Best stable — 1500 req/day FREE
         "gemini-2.5-pro",          # Quality stable — 50 req/day FREE
         "gemini-2.0-flash",        # Backup stable — proven, older
+        "gemini-1.5-flash",        # Legacy stable — wide availability
+        "gemini-1.5-pro",          # Legacy quality
 
-        # ── Preview FREE (experimental — may be unstable) ───────────
+        # ── Gemini Preview FREE (experimental) ──────────────────────
         "gemini-3.1-pro-preview",  # Latest agentic (preview)
         "gemini-3-flash-preview",  # Latest fast    (preview)
         "gemini-3-pro-preview",    # Latest quality (preview)
+        "gemini-2.0-flash-thinking-exp",  # Thinking mode (experimental)
 
-        # ── Paid stable (Anthropic) ──────────────────────────────────
-        "claude-opus-4-6",         # Best reasoning, $5 credit
-        "claude-sonnet-4-6",       # Best value, $5 credit
-        "claude-haiku-4-5",        # Fastest Claude, $5 credit
+        # ── Claude Paid — Latest Models ─────────────────────────────
+        "claude-opus-4-6",         # Best reasoning  — flagship
+        "claude-sonnet-4-6",       # Best value      — recommended
+        "claude-sonnet-4-5",       # Previous sonnet — stable
+        "claude-haiku-4-5",        # Fastest Claude  — budget
+        "claude-haiku-3-5",        # Previous haiku  — very fast
 
         # ── Legacy ───────────────────────────────────────────────────
         "gpt-4o",                  # OpenAI legacy fallback
@@ -141,4 +156,14 @@ if config.DEBUG:
     print(f"[Config] Anthropic Key : {'[OK] Set' if config.ANTHROPIC_API_KEY else '[FAIL] Missing'}")
     print(f"[Config] OpenAI Key    : {'[OK] Set (legacy)' if config.OPENAI_API_KEY else '—'}")
     print(f"[Config] Fallback      : {'enabled' if config.ENABLE_FALLBACK else 'disabled'}")
+
+    # ── Provider confirmation  (easy visual check after .env change) ──
+    if config.ACTIVE_AI_PROVIDER == "anthropic":
+        print(f"[Config] AI Provider   : ANTHROPIC (Claude)")
+        print(f"[Config] Gemini configured as fallback only")
+        if not config.ANTHROPIC_API_KEY:
+            print(f"[Config] ⚠️  WARNING: ACTIVE_AI_PROVIDER=anthropic but ANTHROPIC_API_KEY is missing!")
+    else:
+        print(f"[Config] AI Provider   : GEMINI (Primary)")
+
     print()

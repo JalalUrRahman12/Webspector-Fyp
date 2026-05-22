@@ -52,10 +52,10 @@ class WebSpectorAgent:
         "desktop": (1920, 1080),
     }
 
-    def __init__(self) -> None:
+    def __init__(self, provider: str = None) -> None:
         self.browser_tool = BrowserTool(headless=True, screenshots_dir="screenshots")
-        self.vision_tool  = VisionTool()
-        self.agentic      = AgenticOrchestrator()  # Phase 4: agentic_complete mode
+        self.vision_tool  = VisionTool(provider=provider)
+        self.agentic      = AgenticOrchestrator(provider=provider)  # Phase 4: agentic_complete mode
 
         # Agent memory – reset on each test_website() call
         self.pages_visited: list[dict] = []
@@ -75,6 +75,9 @@ class WebSpectorAgent:
         max_pages: int = 5,
         max_viewports: int = 3,
         use_case: Literal["testing", "demo", "production"] = "testing",
+        update_stage=None,
+        job_id: int = None,
+        job_service=None,
     ) -> dict:
         """
         Run a complete QA test cycle for *url*.
@@ -86,6 +89,7 @@ class WebSpectorAgent:
             max_pages:     Maximum pages to crawl (fast_visual only).
             max_viewports: Viewports to test 1–3 (fast_visual only).
             use_case:      Model selection hint — testing | demo | production.
+            update_stage:  Optional callback for reporting progress back to backend
 
         Returns:
             dict: Full QA report. Always returned even on partial failures.
@@ -94,7 +98,9 @@ class WebSpectorAgent:
             print(f"\n[Agent] ═══ AGENTIC COMPLETE MODE ═══")
             print(f"[Agent] Comprehensive AI-driven QA (10–15 min)")
             print(f"[Agent] Testing: {url}\n")
-            return self.agentic.test_agentic(url)
+            return self.agentic.test_agentic(
+                url, update_stage=update_stage, job_id=job_id, job_service=job_service
+            )
 
         # Default: fast_visual
         return self._test_visual_mode(url, max_pages, max_viewports, use_case)
@@ -780,3 +786,262 @@ class WebSpectorAgent:
             recs.append(_make_rec(issue, "MEDIUM"))
 
         return recs
+
+    # ------------------------------------------------------------------
+    # Multi-Page Website Discovery and Testing
+    # ------------------------------------------------------------------
+
+    def test_website_multi(self, url: str, max_pages: int = 5, update_stage=None, job_id: int = None, job_service=None) -> dict:
+        """
+        Test multiple pages of a website.
+        Generic — discovers pages dynamically, no hardcoding.
+        """
+        all_page_reports = []
+        tested_urls = set()
+        urls_to_test = [url]
+        
+        while urls_to_test and len(tested_urls) < max_pages:
+            current_url = urls_to_test.pop(0)
+            
+            if current_url in tested_urls:
+                continue
+            
+            print(f"\n[MultiPage] Testing page {len(tested_urls)+1}/{max_pages}: {current_url}")
+            
+            try:
+                # Run existing agentic pipeline on this page
+                page_report = self.agentic.test_agentic(
+                    current_url, update_stage=update_stage, job_id=job_id, job_service=job_service
+                )
+                
+                # If Stage 4 returned empty but Stage 1 found issues,
+                # add heuristic bugs directly
+                if not page_report.get("bugs_found"):
+                    heuristic_bugs = self._extract_heuristic_bugs(
+                        page_report.get("page_understanding", {})
+                    )
+                    
+                    from agents.agentic_orchestrator import ReportBug
+                    validated_heuristic = []
+                    for h_bug in heuristic_bugs:
+                        h_bug = self.agentic._strip_internal_test_ids(h_bug)
+                        try:
+                            validated = ReportBug(**h_bug).model_dump()
+                            validated_heuristic.append(validated)
+                        except Exception:
+                            h_bug["category"] = "General"
+                            validated_heuristic.append(h_bug)
+                            
+                    page_report["bugs_found"] = validated_heuristic
+                
+                page_report["page_url"] = current_url
+                page_report["page_number"] = len(tested_urls) + 1
+                all_page_reports.append(page_report)
+                tested_urls.add(current_url)
+                
+                # If this is the main page, discover more URLs
+                if current_url == url and len(tested_urls) < max_pages:
+                    discovered = self._discover_internal_pages(
+                        current_url, page_report, tested_urls, limit=max_pages - 1
+                    )
+                    urls_to_test.extend(discovered)
+                    
+            except Exception as e:
+                print(f"[MultiPage] Page failed: {current_url} — {e}")
+                tested_urls.add(current_url)  # Mark as done even if failed
+                continue
+        
+        # Merge all page reports into master report
+        return self._merge_page_reports(all_page_reports, url)
+
+    def _extract_heuristic_bugs(self, page_understanding: dict) -> list:
+        """
+        Extract definite bugs from Stage 1 data without LLM.
+        These are 100% certain bugs needing no AI interpretation.
+        Generic — works on any website.
+        """
+        bugs = []
+        
+        # Broken images
+        for issue in page_understanding.get(
+            "image_analysis", {}
+        ).get("broken_images", []):
+            bugs.append({
+                "bug_id": f"h{len(bugs)+1}",
+                "title": f"Broken image: {issue['image_src'][:60]}",
+                "description": issue["description"],
+                "severity": "critical",
+                "confidence": 100,
+                "test_that_found_it": "image_validator",
+                "evidence": issue["description"],
+                "suggested_fix": issue.get("fix", "Fix or replace broken image.")
+            })
+        
+        # Missing alt text
+        for issue in page_understanding.get(
+            "image_analysis", {}
+        ).get("missing_alt_text", []):
+            bugs.append({
+                "bug_id": f"h{len(bugs)+1}",
+                "title": f"Missing alt text: {issue['image_src'][:60]}",
+                "description": issue["description"],
+                "severity": "major",
+                "confidence": 100,
+                "test_that_found_it": "image_validator",
+                "evidence": issue["description"],
+                "suggested_fix": issue.get("fix", "Add missing alt text to image.")
+            })
+        
+        # Broken links
+        for link in page_understanding.get(
+            "link_analysis", {}
+        ).get("broken_links", []):
+            bugs.append({
+                "bug_id": f"h{len(bugs)+1}",
+                "title": f"Broken link: {link.get('text', link.get('href',''))}",
+                "description": f"Link returns {link.get('status_code')} error",
+                "severity": "major",
+                "confidence": 100,
+                "test_that_found_it": "link_checker",
+                "evidence": f"HTTP {link.get('status_code')} for {link.get('href')}",
+                "suggested_fix": "Fix or remove the broken link"
+            })
+        
+        return bugs
+
+    def _discover_internal_pages(self, base_url: str, page_report: dict, already_tested: set, limit: int = 4) -> list:
+        """
+        Extract internal links from page report.
+        Generic — uses link_analysis collected by Stage 1.
+        Only returns same-domain pages not yet tested.
+        Max `limit` additional pages returned.
+        """
+        from urllib.parse import urlparse
+        base_domain = urlparse(base_url).netloc
+        
+        discovered = []
+        link_results = (
+            page_report
+            .get("page_understanding", {})
+            .get("link_analysis", {})
+            .get("results", [])
+        )
+        
+        for link in link_results:
+            href = link.get("href", "")
+            status = link.get("status", "")
+            protocol = link.get("protocol", "")
+            
+            # Only internal, working, https/http links
+            if status != "ok":
+                continue
+            if protocol not in ("https", "http"):
+                continue
+            if href in already_tested:
+                continue
+            
+            # Must be same domain
+            try:
+                link_domain = urlparse(href).netloc
+                if link_domain != base_domain:
+                    continue
+            except Exception:
+                continue
+            
+            # Skip obvious non-page resources
+            skip_extensions = (
+                ".pdf", ".jpg", ".jpeg", ".png", ".gif",
+                ".css", ".js", ".ico", ".svg", ".xml",
+                ".zip", ".doc", ".docx"
+            )
+            if any(href.lower().endswith(ext) for ext in skip_extensions):
+                continue
+            
+            # Skip anchor-only links (same page sections)
+            parsed = urlparse(href)
+            if parsed.path == urlparse(base_url).path:
+                continue
+            
+            # Add unique
+            if href not in discovered:
+                discovered.append(href)
+            
+            # Strict enforcement BEFORE test calls
+            if len(discovered) >= limit:
+                break
+        
+        print(f"[MultiPage] Discovered {len(discovered)} internal pages")
+        return discovered
+
+    def _merge_page_reports(self, page_reports: list[dict], base_url: str) -> dict:
+        """
+        Combine multiple page reports into one master report.
+        """
+        if not page_reports:
+            return {"error": "No pages tested", "bugs_found": []}
+        
+        if len(page_reports) == 1:
+            report = page_reports[0]
+            report["multi_page"] = False
+            report["pages_tested"] = 1
+            return report
+        
+        # Collect all bugs with page attribution
+        all_bugs = []
+        bug_counter = 1
+        total_tests = 0
+        
+        for page_report in page_reports:
+            page_url = page_report.get("page_url", base_url)
+            page_bugs = page_report.get("bugs_found", [])
+            
+            for bug in page_bugs:
+                bug["bug_id"] = f"b{bug_counter}"
+                bug["found_on_page"] = page_url
+                bug["page_number"] = page_report.get("page_number", 1)
+                # Add page URL to reproduction steps
+                if bug.get("reproduction_steps"):
+                    bug["reproduction_steps"] = [
+                        f"Navigate to: {page_url}",
+                        *bug["reproduction_steps"][1:]
+                    ]
+                all_bugs.append(bug)
+                bug_counter += 1
+            
+            total_tests += page_report.get(
+                "summary", {}
+            ).get("total_tests_run", 0)
+        
+        critical = sum(1 for b in all_bugs if b.get("severity") == "critical")
+        major = sum(1 for b in all_bugs if b.get("severity") == "major")
+        minor = sum(1 for b in all_bugs if b.get("severity") == "minor")
+        
+        return {
+            "multi_page": True,
+            "pages_tested": len(page_reports),
+            "pages_urls": [r.get("page_url") for r in page_reports],
+            "bugs_found": all_bugs,
+            "summary": {
+                "total_pages_tested": len(page_reports),
+                "total_tests_run": total_tests,
+                "bugs_found": len(all_bugs),
+                "critical_bugs": critical,
+                "major_bugs": major,
+                "minor_bugs": minor,
+            },
+            "issue_analysis": {
+                "by_severity": {
+                    "critical": critical,
+                    "major": major,
+                    "minor": minor,
+                },
+                "most_bugs_on_page": max(
+                    page_reports,
+                    key=lambda r: len(r.get("bugs_found", []))
+                ).get("page_url", base_url)
+            },
+            "status": "completed",
+            "url": base_url,
+            "mode": "multi_page",
+            "generated_at": page_reports[-1].get("generated_at", ""),
+        }

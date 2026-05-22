@@ -39,6 +39,22 @@ Thumbs.db
 API Key.txt
 run database.txt
 *.json
+!package.json
+!package-lock.json
 *.md.resolved
 minimal_test.py
 .venv/
+
+# Local python venvs and temporary agent files
+backend/venv_namal_311/
+.agents/
+agent/
+backend/Reports/
+backend/tmp_*.py
+test_val.py
+read_pdf.py
+html_dumps/
+reports/
+pdf_text.txt
+qa_report.md
+start frontend and backend.txt
